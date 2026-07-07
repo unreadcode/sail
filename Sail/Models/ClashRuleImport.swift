@@ -30,6 +30,7 @@ enum ClashRuleImport {
         var ruleSetDefs: [[String: Any]] = []
         var seenTags = Set<String>()
         var finalOutbound: String?
+        var failedRuleSets: [String] = []  // 收集下载失败的 rule-set
 
         for raw in clashRules {
             let parts = raw.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -50,7 +51,10 @@ enum ClashRuleImport {
                     guard let prov = providers[arg], let url = prov["url"] as? String else { continue }
                     let behavior = (prov["behavior"] as? String ?? "classical").lowercased()
                     let file = dir.appendingPathComponent("\(tag).json")
-                    guard await downloadAndConvert(url, behavior: behavior, to: file, proxyPort: proxyPort) else { continue }
+                    guard await downloadAndConvert(url, behavior: behavior, to: file, proxyPort: proxyPort) else {
+                        failedRuleSets.append(tag)
+                        continue
+                    }
                     ruleSetDefs.append(["type": "local", "tag": tag, "format": "source", "path": file.path])
                     seenTags.insert(tag)
                 }
@@ -64,6 +68,7 @@ enum ClashRuleImport {
                 }
                 let tag = "geoip-\(code)"
                 guard await addGeoRuleSet(tag, kind: "geoip", into: &ruleSetDefs, seen: &seenTags, dir: dir, proxyPort: proxyPort) else {
+                    failedRuleSets.append(tag)
                     continue
                 }
                 sbRules.append(withAction(["rule_set": [tag]], out))
@@ -76,6 +81,7 @@ enum ClashRuleImport {
                 }
                 let tag = "geosite-\(code)"
                 guard await addGeoRuleSet(tag, kind: "geosite", into: &ruleSetDefs, seen: &seenTags, dir: dir, proxyPort: proxyPort) else {
+                    failedRuleSets.append(tag)
                     continue
                 }
                 sbRules.append(withAction(["rule_set": [tag]], out))
@@ -85,6 +91,12 @@ enum ClashRuleImport {
                 guard addMatcher(type, arg, into: &m) else { continue }   // 不认识的类型跳过
                 for obj in m.ruleObjects() { sbRules.append(withAction(obj, out)) }
             }
+        }
+
+        // 如果有任何 rule-set 下载失败，视为本次 build 失败，保留旧缓存
+        // 防止部分成功的规则集替换完整的旧缓存，导致路由行为静默改变
+        guard failedRuleSets.isEmpty else {
+            return false
         }
 
         // 出站分组定义（makeConfig 据此 + 订阅节点生成 selector/url-test 出站）。
