@@ -331,6 +331,7 @@ private struct SingBoxCard: View {
                             .padding(.vertical, 6)
                     } else {
                         ForEach($domainRuleDrafts) { $rule in
+                            let ruleID = rule.id
                             HStack(spacing: 8) {
                                 Picker("", selection: $rule.provider) {
                                     ForEach(DNSProvider.allCases) { Text($0.label).tag($0) }
@@ -342,22 +343,20 @@ private struct SingBoxCard: View {
                                 TextField("example.com, internal.example.com", text: $rule.suffixText)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 12, design: .monospaced))
-                                    .invalidInputBorder(invalidDomainRuleIDs.contains(rule.id))
-                                    .focused($focusedDomainRuleID, equals: rule.id)
+                                    .invalidInputBorder(invalidDomainRuleIDs.contains(ruleID))
+                                    .focused($focusedDomainRuleID, equals: ruleID)
                                     .onSubmit(commitDomainRules)
                                     .onChange(of: rule.suffixText) { _, _ in
-                                        invalidDomainRuleIDs.remove(rule.id)
+                                        invalidDomainRuleIDs.remove(ruleID)
                                         domainRuleError = nil
                                     }
                                     .onChange(of: rule.provider) { _, _ in
-                                        invalidDomainRuleIDs.remove(rule.id)
+                                        invalidDomainRuleIDs.remove(ruleID)
                                         domainRuleError = nil
                                     }
 
                                 Button {
-                                    domainRuleDrafts.removeAll { $0.id == rule.id }
-                                    invalidDomainRuleIDs.remove(rule.id)
-                                    commitDomainRules()
+                                    deleteDomainRule(ruleID)
                                 } label: {
                                     Image(systemName: "trash")
                                 }
@@ -467,6 +466,17 @@ private struct SingBoxCard: View {
         store.setDomainDNSRulesDirectly(rules)
         domainRuleDrafts = store.domainDNSRules.map(DomainDNSRuleDraft.init(rule:))
         invalidDomainRuleIDs = []
+        domainRuleError = nil
+    }
+
+    private func deleteDomainRule(_ id: UUID) {
+        if focusedDomainRuleID == id {
+            focusedDomainRuleID = nil
+        }
+        domainRuleDrafts.removeAll { $0.id == id }
+        invalidDomainRuleIDs.remove(id)
+        commitDomainRules()
+    }
         domainRuleError = nil
     }
 
