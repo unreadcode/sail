@@ -63,7 +63,9 @@ enum ClashRuleImport {
                     continue
                 }
                 let tag = "geoip-\(code)"
-                addRemoteGeo(tag, kind: "geoip", code: code, hasProxy: hasProxy, into: &ruleSetDefs, seen: &seenTags)
+                guard await addGeoRuleSet(tag, kind: "geoip", into: &ruleSetDefs, seen: &seenTags, dir: dir, proxyPort: proxyPort) else {
+                    continue
+                }
                 sbRules.append(withAction(["rule_set": [tag]], out))
 
             case "GEOSITE":
@@ -73,7 +75,9 @@ enum ClashRuleImport {
                     continue
                 }
                 let tag = "geosite-\(code)"
-                addRemoteGeo(tag, kind: "geosite", code: code, hasProxy: hasProxy, into: &ruleSetDefs, seen: &seenTags)
+                guard await addGeoRuleSet(tag, kind: "geosite", into: &ruleSetDefs, seen: &seenTags, dir: dir, proxyPort: proxyPort) else {
+                    continue
+                }
                 sbRules.append(withAction(["rule_set": [tag]], out))
 
             default:
@@ -138,13 +142,62 @@ enum ClashRuleImport {
         return r
     }
 
-    private nonisolated static func addRemoteGeo(_ tag: String, kind: String, code: String, hasProxy: Bool,
-                                                 into defs: inout [[String: Any]], seen: inout Set<String>) {
-        guard !seen.contains(tag) else { return }
+    private nonisolated static func addGeoRuleSet(_ tag: String,
+                                                  kind: String,
+                                                  into defs: inout [[String: Any]],
+                                                  seen: inout Set<String>,
+                                                  dir: URL,
+                                                  proxyPort: Int?) async -> Bool {
+        guard !seen.contains(tag) else { return true }
+        let file = dir.appendingPathComponent("\(tag).srs")
         let url = "https://raw.githubusercontent.com/SagerNet/sing-\(kind)/rule-set/\(tag).srs"
-        defs.append(["type": "remote", "tag": tag, "format": "binary", "url": url,
-                     "download_detour": hasProxy ? "proxy" : "direct"])
-        seen.insert(tag)
+        if await downloadSRS(url, to: file, proxyPort: proxyPort) {
+            defs.append(["type": "local", "tag": tag, "format": "binary", "path": file.path])
+            seen.insert(tag)
+            return true
+        }
+        // 已有全局本地副本时兜底使用，仍避免运行期 remote rule_set 初始化导致内核 FATAL。
+        if let local = GeoData.localRuleSet(tag) {
+            defs.append(["type": "local", "tag": tag, "format": "binary", "path": local.path])
+            seen.insert(tag)
+            return true
+        }
+        return false
+    }
+
+    private nonisolated static func downloadSRS(_ urlString: String, to file: URL, proxyPort: Int?) async -> Bool {
+        guard let url = URL(string: urlString) else { return false }
+        let cfg = URLSessionConfiguration.ephemeral
+        if let port = proxyPort {
+            cfg.connectionProxyDictionary = [
+                kCFNetworkProxiesHTTPEnable as String: true,
+                kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
+                kCFNetworkProxiesHTTPPort as String: port,
+                kCFNetworkProxiesHTTPSEnable as String: true,
+                kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
+                kCFNetworkProxiesHTTPSPort as String: port,
+            ]
+        }
+        do {
+            let (tmp, resp) = try await URLSession(configuration: cfg).download(from: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  isValidSRS(tmp) else { return false }
+            try? FileManager.default.removeItem(at: file)
+            try FileManager.default.moveItem(at: tmp, to: file)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private nonisolated static func isValidSRS(_ file: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
+        defer { try? handle.close() }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+              let size = attrs[.size] as? NSNumber,
+              size.intValue > 64 else { return false }
+        let magic = handle.readData(ofLength: 3)
+        return magic == Data([0x53, 0x52, 0x53])
     }
 
     private nonisolated static func isPrivateGeoIP(_ code: String) -> Bool {

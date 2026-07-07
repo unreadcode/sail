@@ -55,7 +55,12 @@ private struct CustomRulesPane: View {
                         searchPlaceholder: "搜索规则",
                         search: $search
                     ) {
-                        Button { adding = true } label: { Image(systemName: "plus") }
+                        Button {
+                            adding = true
+                        } label: {
+                            Label("添加", systemImage: "plus")
+                                .labelStyle(.titleAndIcon)
+                        }
                             .help("添加规则")
                     }
                     Divider()
@@ -375,6 +380,14 @@ private struct SubscriptionRulesView: View {
         }
     }
 
+    private var currentSubscription: Subscription? {
+        subscriptions.selectedSubscription
+    }
+
+    private var refreshing: Bool {
+        currentSubscription.map { subscriptions.isBusy($0.id) } ?? false
+    }
+
     var body: some View {
         Group {
             if !settings.importSubscriptionRules {
@@ -404,7 +417,24 @@ private struct SubscriptionRulesView: View {
             summary: "从当前订阅导入，只读。",
             searchPlaceholder: "搜索规则",
             search: $search
-        )
+        ) {
+            Button {
+                guard let sub = currentSubscription else { return }
+                Task { await subscriptions.refresh(sub.id, viaProxy: sub.updateViaProxy) }
+            } label: {
+                if refreshing {
+                    HStack(spacing: 6) {
+                        Spinner(size: 12)
+                        Text("刷新")
+                    }
+                } else {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                        .labelStyle(.titleAndIcon)
+                }
+            }
+            .disabled(currentSubscription == nil || refreshing)
+            .help("刷新当前订阅并重新导入规则")
+        }
     }
 
     private var list: some View {
@@ -529,7 +559,15 @@ private struct EffectiveRulesView: View {
             search: $search
         ) {
             Button { Task { await reload() } } label: {
-                if loading { Spinner(size: 12) } else { Image(systemName: "arrow.clockwise") }
+                if loading {
+                    HStack(spacing: 6) {
+                        Spinner(size: 12)
+                        Text("刷新")
+                    }
+                } else {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                        .labelStyle(.titleAndIcon)
+                }
             }
             .help("刷新")
         }

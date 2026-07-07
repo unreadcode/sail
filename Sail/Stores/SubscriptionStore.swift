@@ -193,9 +193,10 @@ final class SubscriptionStore {
         }
         save()
         if SettingsStore.shared.importSubscriptionRules {
-            clearSubrules(id)
             if let clashText {
-                _ = await ClashRuleImport.build(yaml: clashText, into: Self.subrulesDir(id), hasProxy: true, proxyPort: proxyPort)
+                await rebuildSubrules(id, clashText: clashText, proxyPort: proxyPort)
+            } else {
+                clearSubrules(id)
             }
         }
         if KernelRunner.shared.isRunning, selectedSubscription?.id == id {
@@ -240,6 +241,25 @@ final class SubscriptionStore {
         let dir = Self.subrulesDir(id)
         if FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    private func rebuildSubrules(_ id: UUID, clashText: String, proxyPort: Int?) async {
+        let finalDir = Self.subrulesDir(id)
+        let parent = finalDir.deletingLastPathComponent()
+        let tmpDir = parent.appendingPathComponent("\(id.uuidString).tmp-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.removeItem(at: tmpDir)
+        let ok = await ClashRuleImport.build(yaml: clashText, into: tmpDir, hasProxy: true, proxyPort: proxyPort)
+        guard ok else {
+            try? FileManager.default.removeItem(at: tmpDir)
+            return
+        }
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: finalDir)
+        do {
+            try FileManager.default.moveItem(at: tmpDir, to: finalDir)
+        } catch {
+            try? FileManager.default.removeItem(at: tmpDir)
         }
     }
 
