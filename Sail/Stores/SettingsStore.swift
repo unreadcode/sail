@@ -23,6 +23,110 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 常用 DNS 服务。更复杂的 servers/rules 仍通过 Mixin 覆盖。
+enum DNSProvider: String, CaseIterable, Identifiable, Codable {
+    case system
+    case alidnsDoh, alidnsUdp
+    case dnspodDoh, dnspodUdp
+    case cloudflareDoh, cloudflareUdp
+    case googleDoh, googleUdp
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .system: "系统 DNS"
+        case .alidnsDoh: "阿里 DoH"
+        case .alidnsUdp: "阿里 UDP"
+        case .dnspodDoh: "腾讯 DNSPod DoH"
+        case .dnspodUdp: "腾讯 DNSPod UDP"
+        case .cloudflareDoh: "Cloudflare DoH"
+        case .cloudflareUdp: "Cloudflare UDP"
+        case .googleDoh: "Google DoH"
+        case .googleUdp: "Google UDP"
+        }
+    }
+
+    func server(tag: String, detour: String? = nil, domainResolver: String? = "bootstrap") -> [String: Any] {
+        if self == .system { return ["tag": tag, "type": "local"] }
+        var object: [String: Any] = ["tag": tag]
+        switch self {
+        case .alidnsDoh:
+            object.merge(doh(server: "dns.alidns.com", domainResolver: domainResolver)) { _, new in new }
+        case .dnspodDoh:
+            object.merge(doh(server: "doh.pub", domainResolver: domainResolver)) { _, new in new }
+        case .cloudflareDoh:
+            object.merge(doh(server: "cloudflare-dns.com", domainResolver: domainResolver)) { _, new in new }
+        case .googleDoh:
+            object.merge(doh(server: "dns.google", domainResolver: domainResolver)) { _, new in new }
+        case .alidnsUdp:
+            object.merge(udp(server: "223.5.5.5")) { _, new in new }
+        case .dnspodUdp:
+            object.merge(udp(server: "119.29.29.29")) { _, new in new }
+        case .cloudflareUdp:
+            object.merge(udp(server: "1.1.1.1")) { _, new in new }
+        case .googleUdp:
+            object.merge(udp(server: "8.8.8.8")) { _, new in new }
+        case .system: break
+        }
+        if let detour { object["detour"] = detour }
+        return object
+    }
+
+    private func doh(server: String, domainResolver: String?) -> [String: Any] {
+        var object: [String: Any] = [
+            "type": "https",
+            "server": server,
+            "server_port": 443,
+            "path": "/dns-query",
+        ]
+        if let domainResolver { object["domain_resolver"] = domainResolver }
+        return object
+    }
+
+    private func udp(server: String) -> [String: Any] {
+        [
+            "type": "udp",
+            "server": server,
+            "server_port": 53,
+        ]
+    }
+}
+
+/// 指定域名匹配使用指定 DNS。普通域名、*.domain、+.domain 都会转成 domain_regex。
+struct DomainDNSRule: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var provider: DNSProvider = .system
+    var patterns: [String] = []
+    var suffixes: [String] = []
+    var regexes: [String] = []
+}
+
+/// 域名 DNS 输入校验结果。invalid 非空时 UI 不应保存，避免把用户草稿静默丢弃。
+struct DomainDNSMatcherValidation: Equatable {
+    var patterns: [String] = []
+    var suffixes: [String] = []
+    var regexes: [String] = []
+    var invalid: [String] = []
+
+    var isValid: Bool { invalid.isEmpty && !patterns.isEmpty && !regexes.isEmpty }
+}
+
+/// sing-box 内核日志级别。
+enum KernelLogLevel: String, CaseIterable, Identifiable, Codable {
+    case trace, debug, info, warn, error, fatal, panic
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .trace: "跟踪"
+        case .debug: "调试"
+        case .info: "信息"
+        case .warn: "警告"
+        case .error: "错误"
+        case .fatal: "致命"
+        case .panic: "崩溃"
+        }
+    }
+}
+
 /// TUN 虚拟网卡详细配置。
 struct TUNConfig: Codable, Equatable {
     var stack: String = "gvisor"          // system / gvisor / mixed
@@ -47,7 +151,8 @@ struct TUNConfig: Codable, Equatable {
 final class SettingsStore {
     static let shared = SettingsStore()
 
-    static let defaultPort = 7890
+    nonisolated static let defaultPort = 7890
+    nonisolated static let defaultLatencyTestURL = "http://cp.cloudflare.com/generate_204"
     /// sing-box DNS 解析策略（全局，非 TUN 专有）。
     static let dnsStrategies = ["ipv4_only", "prefer_ipv4", "prefer_ipv6"]
 
@@ -64,9 +169,15 @@ final class SettingsStore {
     private(set) var routeMode: ProxyMode = .rule
     /// DNS 解析策略：ipv4_only / prefer_ipv4 / prefer_ipv6。
     private(set) var dnsStrategy: String = "ipv4_only"
+    private(set) var remoteDNSProvider: DNSProvider = .alidnsDoh
+    private(set) var directDNSProvider: DNSProvider = .system
+    private(set) var bootstrapDNSProvider: DNSProvider = .system
+    private(set) var domainDNSRules: [DomainDNSRule] = []
+    private(set) var kernelLogLevel: KernelLogLevel = .info
     private(set) var tun = TUNConfig()
     // 高级：测速超时（毫秒）/ 自动延迟检查 / 检测间隔（秒）
     private(set) var latencyTimeoutMs: Int = 10000
+    private(set) var latencyTestURL: String = defaultLatencyTestURL
     private(set) var autoLatencyCheck: Bool = false
     private(set) var latencyIntervalSec: Int = 300
     private(set) var importSubscriptionRules: Bool = true   // 导入订阅自带的 rules/rule-providers
@@ -78,9 +189,8 @@ final class SettingsStore {
     // MARK: 修改（自动落盘）
 
     func setMixedPort(_ port: Int) {
-        let v = (1...65535).contains(port) ? port : Self.defaultPort
-        guard v != mixedPort else { return }
-        mixedPort = v
+        guard (1...65535).contains(port), port != mixedPort else { return }
+        mixedPort = port
         save()
     }
 
@@ -109,10 +219,172 @@ final class SettingsStore {
     }
 
     func setLatencyTimeout(_ ms: Int) {
-        let v = min(max(ms, 1000), 60000)   // 1~60 秒
-        guard v != latencyTimeoutMs else { return }
-        latencyTimeoutMs = v
+        guard Self.validLatencyTimeoutRange.contains(ms), ms != latencyTimeoutMs else { return }
+        latencyTimeoutMs = ms
         save()
+    }
+
+    func setRemoteDNSProvider(_ provider: DNSProvider) {
+        guard provider != remoteDNSProvider else { return }
+        remoteDNSProvider = provider
+        save()
+        if KernelRunner.shared.isRunning {
+            Task { await KernelRunner.shared.restart() }
+        }
+    }
+
+    func setDirectDNSProvider(_ provider: DNSProvider) {
+        guard provider != directDNSProvider else { return }
+        directDNSProvider = provider
+        save()
+        if KernelRunner.shared.isRunning {
+            Task { await KernelRunner.shared.restart() }
+        }
+    }
+
+    func setBootstrapDNSProvider(_ provider: DNSProvider) {
+        guard provider != bootstrapDNSProvider else { return }
+        bootstrapDNSProvider = provider
+        save()
+        if KernelRunner.shared.isRunning {
+            Task { await KernelRunner.shared.restart() }
+        }
+    }
+
+    func setDomainDNSRules(_ rules: [DomainDNSRule]) {
+        let normalized = Self.normalizedDomainDNSRules(rules)
+        guard normalized != domainDNSRules else { return }
+        domainDNSRules = normalized
+        save()
+        if KernelRunner.shared.isRunning {
+            Task { await KernelRunner.shared.restart() }
+        }
+    }
+
+    static func normalizedDomainDNSRules(_ rules: [DomainDNSRule]) -> [DomainDNSRule] {
+        rules.compactMap { rule in
+            var normalized = rule
+            let rawPatterns = rule.patterns.isEmpty
+                ? rule.suffixes + rule.regexes.map { "regex:\($0)" }
+                : rule.patterns
+            let matchers = validatedDomainMatchers(rawPatterns)
+            normalized.patterns = matchers.patterns
+            normalized.suffixes = []
+            normalized.regexes = matchers.regexes
+            return normalized.regexes.isEmpty ? nil : normalized
+        }
+    }
+
+    static func normalizedDomainPatterns(_ values: [String]) -> [String] {
+        values
+            .flatMap { $0.split { ch in ch == "," || ch == "\n" || ch == "，" }.map(String.init) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .uniqued()
+    }
+
+    static func normalizedDomainSuffixes(_ values: [String]) -> [String] {
+        normalizedDomainMatchers(values).suffixes
+    }
+
+    static func normalizedDomainMatchers(_ values: [String]) -> (suffixes: [String], regexes: [String]) {
+        let validation = validatedDomainMatchers(values)
+        return (validation.suffixes, validation.regexes)
+    }
+
+    static func validatedDomainMatchers(_ values: [String]) -> DomainDNSMatcherValidation {
+        var seen = Set<String>()
+        var seenRegex = Set<String>()
+        var seenPattern = Set<String>()
+        var result = DomainDNSMatcherValidation()
+        let items = values
+            .flatMap { $0.split { ch in ch == "," || ch == "\n" || ch == "，" }.map(String.init) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        for raw in items {
+            guard !raw.isEmpty else { continue }
+            let lower = raw.lowercased()
+            if lower.hasPrefix("regex:") || lower.hasPrefix("regexp:") {
+                let pattern = String(raw.dropFirst(lower.hasPrefix("regex:") ? 6 : 7))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isValidDomainRegex(pattern) else {
+                    result.invalid.append(raw)
+                    continue
+                }
+                if seenRegex.insert(pattern).inserted { result.regexes.append(pattern) }
+                if seenPattern.insert(raw).inserted { result.patterns.append(raw) }
+                continue
+            }
+            if raw.hasPrefix("/"), raw.hasSuffix("/"), raw.count > 2 {
+                let pattern = String(raw.dropFirst().dropLast())
+                guard isValidDomainRegex(pattern) else {
+                    result.invalid.append(raw)
+                    continue
+                }
+                if seenRegex.insert(pattern).inserted { result.regexes.append(pattern) }
+                if seenPattern.insert(raw).inserted { result.patterns.append(raw) }
+                continue
+            }
+
+            var value = lower
+            if value.hasPrefix("+.") || value.hasPrefix("*.") {
+                value.removeFirst(2)
+            } else if value.hasPrefix(".") {
+                value.removeFirst()
+            }
+            guard !value.isEmpty, value.contains("."), !value.contains(" ") else {
+                result.invalid.append(raw)
+                continue
+            }
+            if seen.insert(value).inserted { result.suffixes.append(value) }
+            let escaped = nsRegularExpressionEscapedPattern(value)
+            let pattern = #"^(.+\.)?\#(escaped)$"#
+            if seenRegex.insert(pattern).inserted { result.regexes.append(pattern) }
+            if seenPattern.insert(raw).inserted { result.patterns.append(raw) }
+        }
+        return result
+    }
+
+    nonisolated private static func nsRegularExpressionEscapedPattern(_ value: String) -> String {
+        NSRegularExpression.escapedPattern(for: value)
+    }
+
+    private static func isValidDomainRegex(_ pattern: String) -> Bool {
+        guard !pattern.isEmpty else { return false }
+        return (try? NSRegularExpression(pattern: pattern)) != nil
+    }
+
+    func setKernelLogLevel(_ level: KernelLogLevel) {
+        guard level != kernelLogLevel else { return }
+        kernelLogLevel = level
+        save()
+        if KernelRunner.shared.isRunning {
+            Task { await KernelRunner.shared.restart() }
+        }
+    }
+
+    func setLatencyTestURL(_ raw: String) {
+        guard let v = Self.validLatencyTestURL(raw), v != latencyTestURL else { return }
+        latencyTestURL = v
+        save()
+        // url-test 出站的健康检查地址写在运行配置里，改动后需重启内核才能生效。
+        if KernelRunner.shared.isRunning {
+            Task { await KernelRunner.shared.restart() }
+        }
+    }
+
+    static func validLatencyTestURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              url.host != nil else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func normalizedLatencyTestURL(_ raw: String) -> String {
+        Self.validLatencyTestURL(raw) ?? defaultLatencyTestURL
     }
 
     func setAutoLatencyCheck(_ value: Bool) {
@@ -123,12 +395,14 @@ final class SettingsStore {
     }
 
     func setLatencyInterval(_ sec: Int) {
-        let v = min(max(sec, 10), 3600)     // 10 秒 ~ 1 小时
-        guard v != latencyIntervalSec else { return }
-        latencyIntervalSec = v
+        guard Self.validLatencyIntervalRange.contains(sec), sec != latencyIntervalSec else { return }
+        latencyIntervalSec = sec
         save()
         LatencyTester.shared.restartAuto()
     }
+
+    nonisolated static let validLatencyTimeoutRange = 1000...60000
+    nonisolated static let validLatencyIntervalRange = 10...3600
 
     func setRouteMode(_ mode: ProxyMode) {
         guard mode != routeMode else { return }
@@ -208,11 +482,69 @@ final class SettingsStore {
             var tunEnabled: Bool = false
             var routeMode: String = ProxyMode.rule.rawValue
             var dnsStrategy: String = "ipv4_only"
+            var bootstrapDNSProvider: String = DNSProvider.system.rawValue
+            var remoteDNSProvider: String = DNSProvider.alidnsDoh.rawValue
+            var directDNSProvider: String = DNSProvider.system.rawValue
+            var domainDNSRules: [DomainDNSRule] = []
+            var kernelLogLevel: String = KernelLogLevel.info.rawValue
             var tun = TUNConfig()
             var latencyTimeoutMs: Int = 10000
+            var latencyTestURL: String = SettingsStore.defaultLatencyTestURL
             var autoLatencyCheck: Bool = false
             var latencyIntervalSec: Int = 300
             var importSubscriptionRules: Bool = true
+
+            init() {}
+
+            init(mixedPort: Int, allowLan: Bool, silentStart: Bool, appearance: String,
+                 systemProxyEnabled: Bool, tunEnabled: Bool, routeMode: String, dnsStrategy: String,
+                 bootstrapDNSProvider: String, remoteDNSProvider: String, directDNSProvider: String,
+                 domainDNSRules: [DomainDNSRule], kernelLogLevel: String, tun: TUNConfig,
+                 latencyTimeoutMs: Int, latencyTestURL: String, autoLatencyCheck: Bool,
+                 latencyIntervalSec: Int, importSubscriptionRules: Bool) {
+                self.mixedPort = mixedPort
+                self.allowLan = allowLan
+                self.silentStart = silentStart
+                self.appearance = appearance
+                self.systemProxyEnabled = systemProxyEnabled
+                self.tunEnabled = tunEnabled
+                self.routeMode = routeMode
+                self.dnsStrategy = dnsStrategy
+                self.bootstrapDNSProvider = bootstrapDNSProvider
+                self.remoteDNSProvider = remoteDNSProvider
+                self.directDNSProvider = directDNSProvider
+                self.domainDNSRules = domainDNSRules
+                self.kernelLogLevel = kernelLogLevel
+                self.tun = tun
+                self.latencyTimeoutMs = latencyTimeoutMs
+                self.latencyTestURL = latencyTestURL
+                self.autoLatencyCheck = autoLatencyCheck
+                self.latencyIntervalSec = latencyIntervalSec
+                self.importSubscriptionRules = importSubscriptionRules
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                mixedPort = try c.decodeIfPresent(Int.self, forKey: .mixedPort) ?? SettingsStore.defaultPort
+                allowLan = try c.decodeIfPresent(Bool.self, forKey: .allowLan) ?? false
+                silentStart = try c.decodeIfPresent(Bool.self, forKey: .silentStart) ?? false
+                appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? AppearanceMode.system.rawValue
+                systemProxyEnabled = try c.decodeIfPresent(Bool.self, forKey: .systemProxyEnabled) ?? false
+                tunEnabled = try c.decodeIfPresent(Bool.self, forKey: .tunEnabled) ?? false
+                routeMode = try c.decodeIfPresent(String.self, forKey: .routeMode) ?? ProxyMode.rule.rawValue
+                dnsStrategy = try c.decodeIfPresent(String.self, forKey: .dnsStrategy) ?? "ipv4_only"
+                bootstrapDNSProvider = try c.decodeIfPresent(String.self, forKey: .bootstrapDNSProvider) ?? DNSProvider.system.rawValue
+                remoteDNSProvider = try c.decodeIfPresent(String.self, forKey: .remoteDNSProvider) ?? DNSProvider.alidnsDoh.rawValue
+                directDNSProvider = try c.decodeIfPresent(String.self, forKey: .directDNSProvider) ?? DNSProvider.system.rawValue
+                domainDNSRules = try c.decodeIfPresent([DomainDNSRule].self, forKey: .domainDNSRules) ?? []
+                kernelLogLevel = try c.decodeIfPresent(String.self, forKey: .kernelLogLevel) ?? KernelLogLevel.info.rawValue
+                tun = try c.decodeIfPresent(TUNConfig.self, forKey: .tun) ?? TUNConfig()
+                latencyTimeoutMs = try c.decodeIfPresent(Int.self, forKey: .latencyTimeoutMs) ?? 10000
+                latencyTestURL = try c.decodeIfPresent(String.self, forKey: .latencyTestURL) ?? SettingsStore.defaultLatencyTestURL
+                autoLatencyCheck = try c.decodeIfPresent(Bool.self, forKey: .autoLatencyCheck) ?? false
+                latencyIntervalSec = try c.decodeIfPresent(Int.self, forKey: .latencyIntervalSec) ?? 300
+                importSubscriptionRules = try c.decodeIfPresent(Bool.self, forKey: .importSubscriptionRules) ?? true
+            }
         }
         var app = App()
     }
@@ -226,8 +558,14 @@ final class SettingsStore {
         appearance = AppearanceMode(rawValue: p.app.appearance) ?? .system
         routeMode = ProxyMode(rawValue: p.app.routeMode) ?? .rule
         dnsStrategy = Self.dnsStrategies.contains(p.app.dnsStrategy) ? p.app.dnsStrategy : "ipv4_only"
+        bootstrapDNSProvider = DNSProvider(rawValue: p.app.bootstrapDNSProvider) ?? .system
+        remoteDNSProvider = DNSProvider(rawValue: p.app.remoteDNSProvider) ?? .alidnsDoh
+        directDNSProvider = DNSProvider(rawValue: p.app.directDNSProvider) ?? .system
+        domainDNSRules = Self.normalizedDomainDNSRules(p.app.domainDNSRules)
+        kernelLogLevel = KernelLogLevel(rawValue: p.app.kernelLogLevel) ?? .info
         tun = p.app.tun
         latencyTimeoutMs = min(max(p.app.latencyTimeoutMs, 1000), 60000)
+        latencyTestURL = Self.normalizedLatencyTestURL(p.app.latencyTestURL)
         autoLatencyCheck = p.app.autoLatencyCheck
         latencyIntervalSec = min(max(p.app.latencyIntervalSec, 10), 3600)
         importSubscriptionRules = p.app.importSubscriptionRules
@@ -242,8 +580,15 @@ final class SettingsStore {
         p.app = .init(mixedPort: mixedPort, allowLan: allowLan, silentStart: silentStart,
                       appearance: appearance.rawValue,
                       systemProxyEnabled: systemProxyEnabled, tunEnabled: tunEnabled,
-                      routeMode: routeMode.rawValue, dnsStrategy: dnsStrategy, tun: tun,
-                      latencyTimeoutMs: latencyTimeoutMs, autoLatencyCheck: autoLatencyCheck,
+                      routeMode: routeMode.rawValue, dnsStrategy: dnsStrategy,
+                      bootstrapDNSProvider: bootstrapDNSProvider.rawValue,
+                      remoteDNSProvider: remoteDNSProvider.rawValue,
+                      directDNSProvider: directDNSProvider.rawValue,
+                      domainDNSRules: domainDNSRules,
+                      kernelLogLevel: kernelLogLevel.rawValue,
+                      tun: tun,
+                      latencyTimeoutMs: latencyTimeoutMs, latencyTestURL: latencyTestURL,
+                      autoLatencyCheck: autoLatencyCheck,
                       latencyIntervalSec: latencyIntervalSec,
                       importSubscriptionRules: importSubscriptionRules)
         do {
