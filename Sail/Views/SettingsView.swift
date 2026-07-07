@@ -330,33 +330,38 @@ private struct SingBoxCard: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 6)
                     } else {
-                        ForEach($domainRuleDrafts) { $rule in
-                            let ruleID = rule.id
+                        ForEach(domainRuleDrafts.indices, id: \.self) { index in
                             HStack(spacing: 8) {
-                                Picker("", selection: $rule.provider) {
+                                Picker("", selection: Binding(
+                                    get: { domainRuleDrafts[index].provider },
+                                    set: { domainRuleDrafts[index].provider = $0 }
+                                )) {
                                     ForEach(DNSProvider.allCases) { Text($0.label).tag($0) }
                                 }
                                 .pickerStyle(.menu)
                                 .labelsHidden()
                                 .frame(width: 120)
 
-                                TextField("example.com, internal.example.com", text: $rule.suffixText)
+                                TextField("example.com, internal.example.com", text: Binding(
+                                    get: { domainRuleDrafts[index].suffixText },
+                                    set: { domainRuleDrafts[index].suffixText = $0 }
+                                ))
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 12, design: .monospaced))
-                                    .invalidInputBorder(invalidDomainRuleIDs.contains(ruleID))
-                                    .focused($focusedDomainRuleID, equals: ruleID)
+                                    .invalidInputBorder(invalidDomainRuleIDs.contains(domainRuleDrafts[index].id))
+                                    .focused($focusedDomainRuleID, equals: domainRuleDrafts[index].id)
                                     .onSubmit(commitDomainRules)
-                                    .onChange(of: rule.suffixText) { _, _ in
-                                        invalidDomainRuleIDs.remove(ruleID)
+                                    .onChange(of: domainRuleDrafts[index].suffixText) { _, _ in
+                                        invalidDomainRuleIDs.remove(domainRuleDrafts[index].id)
                                         domainRuleError = nil
                                     }
-                                    .onChange(of: rule.provider) { _, _ in
-                                        invalidDomainRuleIDs.remove(ruleID)
+                                    .onChange(of: domainRuleDrafts[index].provider) { _, _ in
+                                        invalidDomainRuleIDs.remove(domainRuleDrafts[index].id)
                                         domainRuleError = nil
                                     }
 
                                 Button {
-                                    deleteDomainRule(ruleID)
+                                    deleteDomainRule(domainRuleDrafts[index].id)
                                 } label: {
                                     Image(systemName: "trash")
                                 }
