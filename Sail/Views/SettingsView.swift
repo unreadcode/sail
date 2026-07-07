@@ -454,6 +454,7 @@ private struct SingBoxCard: View {
             rule.id = draft.id
             rule.provider = draft.provider
             rule.patterns = validation.patterns
+            rule.suffixes = []  // 已合并到 regexes
             rule.regexes = validation.regexes
             rules.append(rule)
         }
@@ -462,7 +463,8 @@ private struct SingBoxCard: View {
             domainRuleError = "域名 DNS 规则格式无效：\(invalid.prefix(3).joined(separator: ", "))"
             return
         }
-        store.setDomainDNSRules(rules)
+        // 直接设置已验证的规则，跳过 normalizedDomainDNSRules 的重复验证
+        store.setDomainDNSRulesDirectly(rules)
         domainRuleDrafts = store.domainDNSRules.map(DomainDNSRuleDraft.init(rule:))
         invalidDomainRuleIDs = []
         domainRuleError = nil

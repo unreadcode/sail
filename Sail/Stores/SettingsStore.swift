@@ -184,14 +184,25 @@ final class SettingsStore {
 
     private var fileURL: URL { KernelPaths.supportDir.appendingPathComponent("config.json") }
 
+    // DNS 配置变更防抖：300ms 内多次修改只触发一次重启
+    private var dnsRestartTask: Task<Void, Never>?
+
     private init() { load() }
 
     // MARK: 修改（自动落盘）
 
+    /// 设置混合代理端口。仅供内部 UI 使用，调用前必须已校验范围。
+    /// 直接传入无效值会被拒绝（不会校正为默认值）。
     func setMixedPort(_ port: Int) {
         guard (1...65535).contains(port), port != mixedPort else { return }
         mixedPort = port
         save()
+    }
+
+    /// 带防御性校正的端口设置，供外部调用（如未来的 API/插件集成）
+    func setMixedPortSafe(_ port: Int) {
+        let validated = (1...65535).contains(port) ? port : Self.defaultPort
+        setMixedPort(validated)
     }
 
     func setAllowLan(_ value: Bool) {
@@ -218,37 +229,39 @@ final class SettingsStore {
         NSApp.appearance = appearance.nsAppearance
     }
 
+    /// 设置延迟检测超时。仅供内部 UI 使用，调用前必须已校验范围。
+    /// 直接传入无效值会被拒绝（不会校正为默认值）。
     func setLatencyTimeout(_ ms: Int) {
         guard Self.validLatencyTimeoutRange.contains(ms), ms != latencyTimeoutMs else { return }
         latencyTimeoutMs = ms
         save()
     }
 
+    /// 带防御性校正的超时设置，供外部调用（如未来的 API/插件集成）
+    func setLatencyTimeoutSafe(_ ms: Int) {
+        let validated = min(max(ms, 1000), 60000)
+        setLatencyTimeout(validated)
+    }
+
     func setRemoteDNSProvider(_ provider: DNSProvider) {
         guard provider != remoteDNSProvider else { return }
         remoteDNSProvider = provider
         save()
-        if KernelRunner.shared.isRunning {
-            Task { await KernelRunner.shared.restart() }
-        }
+        scheduleRestartForDNSChange()
     }
 
     func setDirectDNSProvider(_ provider: DNSProvider) {
         guard provider != directDNSProvider else { return }
         directDNSProvider = provider
         save()
-        if KernelRunner.shared.isRunning {
-            Task { await KernelRunner.shared.restart() }
-        }
+        scheduleRestartForDNSChange()
     }
 
     func setBootstrapDNSProvider(_ provider: DNSProvider) {
         guard provider != bootstrapDNSProvider else { return }
         bootstrapDNSProvider = provider
         save()
-        if KernelRunner.shared.isRunning {
-            Task { await KernelRunner.shared.restart() }
-        }
+        scheduleRestartForDNSChange()
     }
 
     func setDomainDNSRules(_ rules: [DomainDNSRule]) {
@@ -256,22 +269,43 @@ final class SettingsStore {
         guard normalized != domainDNSRules else { return }
         domainDNSRules = normalized
         save()
-        if KernelRunner.shared.isRunning {
-            Task { await KernelRunner.shared.restart() }
+        scheduleRestartForDNSChange()
+    }
+
+    /// 直接设置已验证的域名 DNS 规则（跳过重复验证）
+    func setDomainDNSRulesDirectly(_ rules: [DomainDNSRule]) {
+        guard rules != domainDNSRules else { return }
+        domainDNSRules = rules
+        save()
+        scheduleRestartForDNSChange()
+    }
+
+    /// DNS 配置变更防抖：300ms 内多次修改只触发一次内核重启
+    private func scheduleRestartForDNSChange() {
+        guard KernelRunner.shared.isRunning else { return }
+        dnsRestartTask?.cancel()
+        dnsRestartTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            await KernelRunner.shared.restart()
         }
     }
 
     static func normalizedDomainDNSRules(_ rules: [DomainDNSRule]) -> [DomainDNSRule] {
         rules.compactMap { rule in
-            var normalized = rule
+            // 如果 patterns 为空，则从 suffixes/regexes 重建
             let rawPatterns = rule.patterns.isEmpty
                 ? rule.suffixes + rule.regexes.map { "regex:\($0)" }
                 : rule.patterns
-            let matchers = validatedDomainMatchers(rawPatterns)
-            normalized.patterns = matchers.patterns
-            normalized.suffixes = []
-            normalized.regexes = matchers.regexes
-            return normalized.regexes.isEmpty ? nil : normalized
+            // 统一校验和规范化（只调用一次 validatedDomainMatchers）
+            let validation = validatedDomainMatchers(rawPatterns)
+            guard validation.isValid else { return nil }
+
+            var normalized = rule
+            normalized.patterns = validation.patterns
+            normalized.suffixes = []  // 已合并到 regexes
+            normalized.regexes = validation.regexes
+            return normalized
         }
     }
 
@@ -331,7 +365,18 @@ final class SettingsStore {
             } else if value.hasPrefix(".") {
                 value.removeFirst()
             }
-            guard !value.isEmpty, value.contains("."), !value.contains(" ") else {
+            // 增强域名验证：拒绝空值、单点号、连续点号、仅空格、不含点号
+            guard !value.isEmpty,
+                  value != ".",
+                  !value.contains(".."),
+                  value.contains("."),
+                  !value.contains(" "),
+                  value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+                result.invalid.append(raw)
+                continue
+            }
+            // 基本域名格式验证：至少包含一个字母/数字
+            guard value.rangeOfCharacter(from: .alphanumerics) != nil else {
                 result.invalid.append(raw)
                 continue
             }
@@ -394,11 +439,19 @@ final class SettingsStore {
         LatencyTester.shared.restartAuto()
     }
 
+    /// 设置延迟检测间隔。仅供内部 UI 使用，调用前必须已校验范围。
+    /// 直接传入无效值会被拒绝（不会校正为默认值）。
     func setLatencyInterval(_ sec: Int) {
         guard Self.validLatencyIntervalRange.contains(sec), sec != latencyIntervalSec else { return }
         latencyIntervalSec = sec
         save()
         LatencyTester.shared.restartAuto()
+    }
+
+    /// 带防御性校正的间隔设置，供外部调用（如未来的 API/插件集成）
+    func setLatencyIntervalSafe(_ sec: Int) {
+        let validated = min(max(sec, 10), 3600)
+        setLatencyInterval(validated)
     }
 
     nonisolated static let validLatencyTimeoutRange = 1000...60000

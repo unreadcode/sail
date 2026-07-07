@@ -622,8 +622,19 @@ final class KernelRunner {
             healthCheckURL: settings.latencyTestURL)
         var outbounds = topo.outbounds
         outbounds.append(["type": "direct", "tag": "direct"])
+        let validOutboundTags = Set(outbounds.compactMap { $0["tag"] as? String })
         let hasProxy = topo.hasNodes
         let proxyTag = topo.master   // 路由 / DNS 里「走代理」指向的主选择器 tag（无节点时为 "direct"）
+        func validImportedRules(_ rules: [[String: Any]]) -> [[String: Any]] {
+            rules.compactMap { rule in
+                guard let outbound = rule["outbound"] as? String else { return rule }
+                return validOutboundTags.contains(outbound) ? rule : nil
+            }
+        }
+        func validFinal(_ final: String?) -> String {
+            guard let final, validOutboundTags.contains(final) else { return proxyTag }
+            return final
+        }
 
         // 路由
         var route: [String: Any] = ["auto_detect_interface": isTun ? settings.tun.autoDetectInterface : true]
@@ -637,7 +648,7 @@ final class KernelRunner {
         } else if hasAirportGroups, let imported {
             // 订阅自带规则（已转换落盘）：用它替代内置 geosite-cn/geoip-cn 分流，去向指向真实组。
             // 私网仍先直连；用户手填规则随后注入在最前（优先级最高）。
-            route["rules"] = [["action": "sniff"], ["ip_is_private": true, "outbound": "direct"]] + imported.rules
+            route["rules"] = [["action": "sniff"], ["ip_is_private": true, "outbound": "direct"]] + validImportedRules(imported.rules)
             route["rule_set"] = imported.ruleSet.map { set -> [String: Any] in
                 // 本地已有该 geo 的 .srs（geoip-cn/geosite-cn/ads 等）→ 改用 local，避免启动时经
                 // 尚未就绪的代理远程下载 → rule-set init 超时让 sing-box FATAL、内核起不来（典型 bootstrap 死锁）。
@@ -649,7 +660,7 @@ final class KernelRunner {
                 guard (set["download_detour"] as? String) == "proxy" else { return set }
                 var s = set; s["download_detour"] = proxyTag; return s
             }
-            route["final"] = imported.final ?? proxyTag
+            route["final"] = validFinal(imported.final)
         } else { // 规则分流（内置 geosite-cn/geoip-cn，去向 = 主选择器）
             route["rules"] = [
                 ["action": "sniff"],
@@ -747,7 +758,7 @@ final class KernelRunner {
             route["rules"] = rules
             route["default_domain_resolver"] = "bootstrap" // 解析节点域名走本地 bootstrap，避免鸡生蛋
             config["route"] = route
-            dns["final"] = hasProxy ? "remote-dns" : "direct-dns"
+            dns["final"] = (!hasProxy || mode == .direct) ? "direct-dns" : "remote-dns"
 
             // DNS 分流（关键）：让国内域名走 direct-dns 解析。否则所有 DNS 都
             // 兜底经代理的海外 remote-dns —— 国内域名既白花一次 ~200ms 海外往返，又被解析成海外

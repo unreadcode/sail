@@ -192,8 +192,8 @@ final class SubscriptionStore {
             subscriptions[i].name = autoName
         }
         save()
-        clearSubrules(id)
         if SettingsStore.shared.importSubscriptionRules {
+            clearSubrules(id)
             if let clashText {
                 _ = await ClashRuleImport.build(yaml: clashText, into: Self.subrulesDir(id), hasProxy: true, proxyPort: proxyPort)
             }

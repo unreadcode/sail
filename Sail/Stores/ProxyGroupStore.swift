@@ -302,6 +302,7 @@ final class ProxyGroupStore {
         leafResults results: [String: Int?],
         mapping namesByMember: [(top: String, leaves: [String])]
     ) {
+        // 先用聚合延迟更新目标组的顶层成员（嵌套组显示其所有叶子节点的最小延迟）
         if let gi = groups.firstIndex(where: { $0.id == groupName }) {
             let aggregated = aggregate(results: results, by: namesByMember)
             for mi in groups[gi].members.indices {
@@ -310,10 +311,15 @@ final class ProxyGroupStore {
                 groups[gi].members[mi].delay = aggregated[name] ?? nil
             }
         }
+        // 再用原始叶子结果更新所有组中的真实节点成员（非嵌套组的成员）
+        // 注意：只更新非组成员，避免覆盖上面写入的聚合延迟
+        let groupNames = Set(groups.map { $0.name })
         for gi in groups.indices {
             for mi in groups[gi].members.indices {
-                let name = groups[gi].members[mi].name
-                if let result = results[name] {
+                let member = groups[gi].members[mi]
+                // 跳过嵌套组成员，只更新真实节点
+                guard !member.isGroup, !groupNames.contains(member.name) else { continue }
+                if let result = results[member.name] {
                     groups[gi].members[mi].delay = result
                 }
             }

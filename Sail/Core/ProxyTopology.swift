@@ -12,6 +12,71 @@ enum ProxyTopology {
     nonisolated static let masterTag = "Proxy"
     nonisolated static let autoTag = "Auto"
 
+    /// 正则表达式缓存（跨调用复用，避免重复编译相同 filter 模式）
+    nonisolated(unsafe) private static var regexCache: [String: NSRegularExpression] = [:]
+    nonisolated(unsafe) private static var regexAccessOrder: [String] = []  // LRU 顺序跟踪
+    nonisolated private static let regexCacheLock = NSLock()
+    nonisolated private static let regexCacheMaxSize = 50
+
+    /// 验证正则模式复杂度，防止 ReDoS 攻击
+    nonisolated private static func isRegexSafe(_ pattern: String) -> Bool {
+        // 拒绝嵌套量词（ReDoS 的主要来源）：(a+)+, (a*)+, (a+)*, (a*)*, (a{n,m})+, etc.
+        let nestedQuantifiers = try? NSRegularExpression(pattern: #"\([^)]*[+*?]\)[+*?{]"#)
+        if let re = nestedQuantifiers, re.firstMatch(in: pattern, range: NSRange(pattern.startIndex..., in: pattern)) != nil {
+            return false
+        }
+
+        // 拒绝过长的模式（可能包含复杂回溯结构）
+        if pattern.count > 200 {
+            return false
+        }
+
+        // 拒绝超过 3 层嵌套的括号（复杂度指标）
+        var depth = 0, maxDepth = 0
+        for ch in pattern {
+            if ch == "(" { depth += 1; maxDepth = max(maxDepth, depth) }
+            else if ch == ")" { depth -= 1 }
+        }
+        if maxDepth > 3 {
+            return false
+        }
+
+        return true
+    }
+
+    nonisolated private static func cachedRegex(_ pattern: String) -> NSRegularExpression? {
+        regexCacheLock.lock()
+        defer { regexCacheLock.unlock() }
+
+        // 安全检查：拒绝可能导致 ReDoS 的模式
+        guard isRegexSafe(pattern) else {
+            return nil
+        }
+
+        if let cached = regexCache[pattern] {
+            // 更新访问顺序（移到末尾）
+            if let idx = regexAccessOrder.firstIndex(of: pattern) {
+                regexAccessOrder.remove(at: idx)
+            }
+            regexAccessOrder.append(pattern)
+            return cached
+        }
+
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+
+        // 真正的 LRU：超过容量时删除最少使用的（首个）
+        if regexCache.count >= regexCacheMaxSize, let oldest = regexAccessOrder.first {
+            regexCache.removeValue(forKey: oldest)
+            regexAccessOrder.removeFirst()
+        }
+
+        regexCache[pattern] = re
+        regexAccessOrder.append(pattern)
+        return re
+    }
+
     struct Result {
         /// 节点出站 + 组出站（不含 direct，调用方自行追加）。
         var outbounds: [[String: Any]]
@@ -44,12 +109,21 @@ enum ProxyTopology {
         guard !nodeTags.isEmpty else {
             return Result(outbounds: [], master: "direct", groupOutbounds: [], protoByTag: [:], hasNodes: false)
         }
-        let groupOuts: [[String: Any]]
-        let master: String
+        var groupOuts: [[String: Any]]
+        var master: String
         if !importedGroups.isEmpty {
             groupOuts = groupOutbounds(importedGroups, allNodeTags: nodeTags, nameToTag: nameToTag,
                                        overrides: overrides, healthCheckURL: healthCheckURL)
-            master = importedFinal ?? (importedGroups.first?["tag"] as? String) ?? masterTag
+            if groupOuts.isEmpty {
+                groupOuts = synthesizedGroups(nodeTags: nodeTags, overrides: overrides, healthCheckURL: healthCheckURL)
+                master = masterTag
+            } else {
+                // master 必须指向实际存在的组：优先用 importedFinal（若存在），否则用第一个实际输出的组。
+                let actualGroupTags = Set(groupOuts.compactMap { $0["tag"] as? String })
+                master = importedFinal.flatMap { actualGroupTags.contains($0) ? $0 : nil }
+                    ?? groupOuts.first?["tag"] as? String
+                    ?? masterTag
+            }
         } else {
             groupOuts = synthesizedGroups(nodeTags: nodeTags, overrides: overrides, healthCheckURL: healthCheckURL)
             master = masterTag
@@ -129,13 +203,9 @@ enum ProxyTopology {
                                            healthCheckURL: String = SettingsStore.defaultLatencyTestURL) -> [[String: Any]] {
         let groupTags = Set(groups.compactMap { $0["tag"] as? String })
         var outs: [[String: Any]] = []
-        var regexCache: [String: NSRegularExpression] = [:]
-        func regex(_ pattern: String) -> NSRegularExpression? {
-            if let cached = regexCache[pattern] { return cached }
-            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
-            regexCache[pattern] = re
-            return re
-        }
+        var skippedGroups: Set<String> = []  // 记录被跳过的组
+
+        // 第一遍：构建所有组，记录被跳过的
         for g in groups {
             guard let tag = g["tag"] as? String, let type = g["type"] as? String else { continue }
             var members: [String] = []
@@ -145,10 +215,10 @@ enum ProxyTopology {
             if shouldExpandNodePool {
                 // filter / exclude-filter（正则按节点名 = tag 筛选 use 展开的节点池）。
                 var pool = allNodeTags
-                if let f = g["filter"] as? String, let re = regex(f) {
+                if let f = g["filter"] as? String, let re = cachedRegex(f) {
                     pool = pool.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }
                 }
-                if let ex = g["excludeFilter"] as? String, let re = regex(ex) {
+                if let ex = g["excludeFilter"] as? String, let re = cachedRegex(ex) {
                     pool = pool.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) == nil }
                 }
                 members += pool
@@ -161,7 +231,15 @@ enum ProxyTopology {
             }
             // 去重保序
             members = orderedUnique(members)
-            if members.isEmpty { members = hasFilter ? ["direct"] : (allNodeTags.isEmpty ? ["direct"] : allNodeTags) }
+            // 空组兜底：有过滤器且筛选为空时跳过该组（避免静默回退直连），
+            // 否则兜底为全部节点（无节点时才用 direct）。
+            if members.isEmpty {
+                if hasFilter && shouldExpandNodePool {
+                    skippedGroups.insert(tag)
+                    continue
+                }
+                members = allNodeTags.isEmpty ? ["direct"] : allNodeTags
+            }
             var o: [String: Any] = ["type": type, "tag": tag, "outbounds": members]
             if type == "urltest" {
                 o["url"] = healthCheckURL
@@ -181,6 +259,30 @@ enum ProxyTopology {
             }
             outs.append(o)
         }
+
+        // 清理所有组对被跳过组的引用；父组被清空时也跳过，继续向上传播。
+        var changed = true
+        while changed {
+            changed = false
+            for i in outs.indices.reversed() {
+                guard let tag = outs[i]["tag"] as? String,
+                      var members = outs[i]["outbounds"] as? [String] else { continue }
+                members.removeAll { skippedGroups.contains($0) }
+                if members.isEmpty {
+                    skippedGroups.insert(tag)
+                    outs.remove(at: i)
+                    changed = true
+                    continue
+                }
+                outs[i]["outbounds"] = members
+                if outs[i]["type"] as? String == "selector",
+                   let def = outs[i]["default"] as? String,
+                   !members.contains(def) {
+                    outs[i]["default"] = members.first
+                }
+            }
+        }
+
         return outs
     }
 }
