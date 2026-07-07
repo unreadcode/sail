@@ -86,11 +86,11 @@ enum ClashRuleImport {
                 "tag": name,
                 "type": ctype == "select" ? "selector" : "urltest",   // url-test/fallback/load-balance → urltest
                 "members": (g["proxies"] as? [Any])?.compactMap { $0 as? String } ?? [],
-                "useAll": !((g["use"] as? [Any])?.isEmpty ?? true),    // use 任意 provider → 全部订阅节点
+                "useAll": !((g["use"] as? [Any])?.isEmpty ?? true) || (g["include-all"] as? Bool == true),
             ]
-            // filter / exclude-filter（正则，按节点名筛选 use 展开的节点）：现代机场常用
-            // `use:[provider] + filter:香港|HK` 给组按地区筛节点。Sail 把所有 provider 拍平成一个列表，
-            // 无法按 provider 限定范围，但能按名称正则筛——覆盖绝大多数 filter 用法。
+            // use/include-all + filter / exclude-filter（正则，按节点名筛选展开的节点池）：现代机场常用
+            // Clash 常见 `use:[provider] + filter:香港|HK`，Stash 常见 `include-all:true + filter`。
+            // Sail 已把订阅节点拍平成当前订阅节点池，因此两者都展开为当前订阅节点池后按名称正则筛选。
             if let f = g["filter"] as? String, !f.isEmpty { gd["filter"] = f }
             if let ex = g["exclude-filter"] as? String, !ex.isEmpty { gd["excludeFilter"] = ex }
             if gd["type"] as? String == "urltest" {
@@ -144,7 +144,10 @@ enum ClashRuleImport {
         var domain: [String] = [], domainSuffix: [String] = [], domainKeyword: [String] = []
         var ipCidr: [String] = [], process: [String] = [], sourceIPCidr: [String] = []
         var port: [Int] = []
-        func ruleObjects() -> [[String: Any]] {
+
+        nonisolated init() {}
+
+        nonisolated func ruleObjects() -> [[String: Any]] {
             var r: [[String: Any]] = []
             if !domain.isEmpty { r.append(["domain": domain]) }
             if !domainSuffix.isEmpty { r.append(["domain_suffix": domainSuffix]) }

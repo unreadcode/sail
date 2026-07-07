@@ -9,12 +9,8 @@ import Foundation
 /// - 否则 → 合成 `Proxy`(selector, 含 `Auto` + 全部节点) + `Auto`(urltest, 全部节点)，主选择器 = `Proxy`。
 enum ProxyTopology {
     /// 合成模式的主选择器 / 自动组 tag（机场模式用机场原组名，不走这俩）。
-    static let masterTag = "Proxy"
-    static let autoTag = "Auto"
-
-    /// url-test 健康检查地址：订阅常写死 www.gstatic.com，但不少节点连不上它 → url-test 全超时、
-    /// 选不出节点 → 走该组的流量直接断。统一覆盖成更普遍可达的 Cloudflare。
-    static let healthCheckURL = "http://cp.cloudflare.com/generate_204"
+    nonisolated static let masterTag = "Proxy"
+    nonisolated static let autoTag = "Auto"
 
     struct Result {
         /// 节点出站 + 组出站（不含 direct，调用方自行追加）。
@@ -37,7 +33,8 @@ enum ProxyTopology {
     nonisolated static func build(nodes: [ProxyNode],
                                   importedGroups: [[String: Any]],
                                   importedFinal: String?,
-                                  overrides: [String: String]) -> Result {
+                                  overrides: [String: String],
+                                  healthCheckURL: String = SettingsStore.defaultLatencyTestURL) -> Result {
         let (nodeOuts, nameToTag) = nodeOutbounds(nodes)
         let nodeTags = nodeOuts.compactMap { $0["tag"] as? String }
         var protoByTag: [String: String] = [:]
@@ -50,10 +47,11 @@ enum ProxyTopology {
         let groupOuts: [[String: Any]]
         let master: String
         if !importedGroups.isEmpty {
-            groupOuts = groupOutbounds(importedGroups, allNodeTags: nodeTags, nameToTag: nameToTag, overrides: overrides)
+            groupOuts = groupOutbounds(importedGroups, allNodeTags: nodeTags, nameToTag: nameToTag,
+                                       overrides: overrides, healthCheckURL: healthCheckURL)
             master = importedFinal ?? (importedGroups.first?["tag"] as? String) ?? masterTag
         } else {
-            groupOuts = synthesizedGroups(nodeTags: nodeTags, overrides: overrides)
+            groupOuts = synthesizedGroups(nodeTags: nodeTags, overrides: overrides, healthCheckURL: healthCheckURL)
             master = masterTag
         }
         return Result(outbounds: nodeOuts + groupOuts, master: master,
@@ -63,7 +61,8 @@ enum ProxyTopology {
     /// 合成默认组（机场没给 proxy-groups 时）：
     /// `Auto`(urltest, 全部节点) + `Proxy`(selector, [Auto] + 全部节点, default = override ?? Auto)。
     /// 用户在 `Proxy` 里点 `Auto` = 按延迟自动；点某节点 = 钉住该节点。
-    nonisolated static func synthesizedGroups(nodeTags: [String], overrides: [String: String]) -> [[String: Any]] {
+    nonisolated static func synthesizedGroups(nodeTags: [String], overrides: [String: String],
+                                              healthCheckURL: String = SettingsStore.defaultLatencyTestURL) -> [[String: Any]] {
         let auto: [String: Any] = [
             "type": "urltest", "tag": autoTag, "outbounds": nodeTags,
             "url": healthCheckURL, "interval": "300s", "idle_timeout": "2100s",   // interval ≤ idle_timeout
@@ -115,39 +114,54 @@ enum ProxyTopology {
         return map
     }
 
+    nonisolated private static func orderedUnique(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.filter { seen.insert($0).inserted }
+    }
+
     // MARK: proxy-group → 出站
 
     /// 把订阅 proxy-group 定义转成 sing-box selector / url-test 出站。成员名解析为节点 tag / 嵌套组 / direct；
     /// useAll 展开为全部节点；空组兜底为全部节点（或 direct）。
     /// url-test **永远只读自动**（sing-box / clash_api 不支持手动切 url-test）；要钉节点请切其父 selector。
     nonisolated static func groupOutbounds(_ groups: [[String: Any]], allNodeTags: [String], nameToTag: [String: String],
-                                           overrides: [String: String] = [:]) -> [[String: Any]] {
+                                           overrides: [String: String] = [:],
+                                           healthCheckURL: String = SettingsStore.defaultLatencyTestURL) -> [[String: Any]] {
         let groupTags = Set(groups.compactMap { $0["tag"] as? String })
         var outs: [[String: Any]] = []
+        var regexCache: [String: NSRegularExpression] = [:]
+        func regex(_ pattern: String) -> NSRegularExpression? {
+            if let cached = regexCache[pattern] { return cached }
+            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+            regexCache[pattern] = re
+            return re
+        }
         for g in groups {
             guard let tag = g["tag"] as? String, let type = g["type"] as? String else { continue }
             var members: [String] = []
-            if (g["useAll"] as? Bool) == true {
+            let declaredMembers = (g["members"] as? [String]) ?? []
+            let hasFilter = g["filter"] != nil || g["excludeFilter"] != nil
+            let shouldExpandNodePool = (g["useAll"] as? Bool) == true || (hasFilter && declaredMembers.isEmpty)
+            if shouldExpandNodePool {
                 // filter / exclude-filter（正则按节点名 = tag 筛选 use 展开的节点池）。
                 var pool = allNodeTags
-                if let f = g["filter"] as? String, let re = try? NSRegularExpression(pattern: f, options: [.caseInsensitive]) {
+                if let f = g["filter"] as? String, let re = regex(f) {
                     pool = pool.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }
                 }
-                if let ex = g["excludeFilter"] as? String, let re = try? NSRegularExpression(pattern: ex, options: [.caseInsensitive]) {
+                if let ex = g["excludeFilter"] as? String, let re = regex(ex) {
                     pool = pool.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) == nil }
                 }
                 members += pool
             }
-            for name in (g["members"] as? [String] ?? []) {
-                if name == "DIRECT" { members.append("direct") }
-                else if name == "REJECT" || name == "REJECT-DROP" || name == "PASS" { continue }
+            for name in declaredMembers {
+                if name.uppercased() == "DIRECT" { members.append(SpecialOutbound.direct) }
+                else if SpecialOutbound.isBlocked(name) { continue }
                 else if groupTags.contains(name) { members.append(name) }      // 嵌套组
                 else if let t = nameToTag[name] { members.append(t) }          // 节点名
             }
             // 去重保序
-            var seen = Set<String>()
-            members = members.filter { seen.insert($0).inserted }
-            if members.isEmpty { members = allNodeTags.isEmpty ? ["direct"] : allNodeTags }
+            members = orderedUnique(members)
+            if members.isEmpty { members = hasFilter ? ["direct"] : (allNodeTags.isEmpty ? ["direct"] : allNodeTags) }
             var o: [String: Any] = ["type": type, "tag": tag, "outbounds": members]
             if type == "urltest" {
                 o["url"] = healthCheckURL
