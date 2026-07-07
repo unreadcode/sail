@@ -12,7 +12,7 @@ struct RulesView: View {
             }
             .pickerStyle(.segmented).labelsHidden()
             .frame(maxWidth: 240)
-            .padding(.horizontal, 24).padding(.top, 14).padding(.bottom, 12)
+            .pageTopBar()
             Divider()
             if tab == 0 { CustomRulesPane() } else { EffectiveRulesView() }
         }
@@ -150,7 +150,7 @@ private struct EffectiveRulesView: View {
             }
             .help("刷新")
         }
-        .padding(.horizontal, 24).padding(.vertical, 12)
+        .pageTopBar()
     }
 
     private var list: some View {
@@ -220,8 +220,8 @@ private struct EffectiveRulesView: View {
 
     // MARK: 拉取 /rules
 
-    private struct Payload: Decodable { let rules: [Item] }
-    private struct Item: Decodable { let type: String; let payload: String; let proxy: String }
+    nonisolated private struct Payload: Decodable { let rules: [Item] }
+    nonisolated private struct Item: Decodable { let type: String; let payload: String; let proxy: String }
 
     nonisolated private static func fetch() async throws -> [EffRule] {
         guard let url = URL(string: "http://127.0.0.1:\(TrafficMonitor.apiPort)/rules") else { return [] }
