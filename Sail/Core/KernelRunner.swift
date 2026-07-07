@@ -781,7 +781,7 @@ final class KernelRunner {
         // 注入用户自定义规则：放在 sniff/hijack-dns 之后、内置分流之前，优先级最高。
         // 「走代理」去向 = 主选择器 tag（proxyTag），无节点时传 nil 跳过。
         let ruleProxyTag = hasProxy ? proxyTag : nil
-        let userRules = RuleStore.shared.singBoxRules(proxyTag: ruleProxyTag)
+        let userRules = RuleStore.shared.singBoxRules(proxyTag: ruleProxyTag, validOutboundTags: validOutboundTags)
         if !userRules.isEmpty {
             var rules = (route["rules"] as? [[String: Any]]) ?? []
             let prefix = rules.prefix {

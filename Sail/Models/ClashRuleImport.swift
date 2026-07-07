@@ -60,7 +60,6 @@ enum ClashRuleImport {
                 let code = sanitize(arg.lowercased())
                 guard !code.isEmpty else { continue }
                 if isPrivateGeoIP(code) {
-                    sbRules.append(withAction(["ip_is_private": true], out))
                     continue
                 }
                 let tag = "geoip-\(code)"
@@ -70,6 +69,9 @@ enum ClashRuleImport {
             case "GEOSITE":
                 let code = sanitize(arg.lowercased())
                 guard !code.isEmpty else { continue }
+                if isPrivateGeo(code) {
+                    continue
+                }
                 let tag = "geosite-\(code)"
                 addRemoteGeo(tag, kind: "geosite", code: code, hasProxy: hasProxy, into: &ruleSetDefs, seen: &seenTags)
                 sbRules.append(withAction(["rule_set": [tag]], out))
@@ -149,9 +151,13 @@ enum ClashRuleImport {
         code == "private" || code == "lan"
     }
 
+    private nonisolated static func isPrivateGeo(_ code: String) -> Bool {
+        code == "private"
+    }
+
     private nonisolated static func normalizePrivateGeoIP(rules: [[String: Any]], ruleSet: [[String: Any]])
         -> (rules: [[String: Any]], ruleSet: [[String: Any]]) {
-        let privateTags = Set(["geoip-private", "geoip-lan"])
+        let privateTags = Set(["geoip-private", "geoip-lan", "geosite-private"])
         let filteredRuleSet = ruleSet.filter { set in
             guard let tag = set["tag"] as? String else { return true }
             return !privateTags.contains(tag)
@@ -169,10 +175,6 @@ enum ClashRuleImport {
                 kept["rule_set"] = remaining
                 normalizedRules.append(kept)
             }
-            var privateRule = rule
-            privateRule.removeValue(forKey: "rule_set")
-            privateRule["ip_is_private"] = true
-            normalizedRules.append(privateRule)
         }
         return (normalizedRules, filteredRuleSet)
     }
