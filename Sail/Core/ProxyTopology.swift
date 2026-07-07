@@ -26,8 +26,8 @@ enum ProxyTopology {
             return false
         }
 
-        // 拒绝过长的模式（可能包含复杂回溯结构）
-        if pattern.count > 200 {
+        // 允许 Clash/Stash 常见的地区筛选 + 排除订阅信息正则；过长模式仍拒绝。
+        if pattern.count > 1024 {
             return false
         }
 
@@ -215,10 +215,18 @@ enum ProxyTopology {
             if shouldExpandNodePool {
                 // filter / exclude-filter（正则按节点名 = tag 筛选 use 展开的节点池）。
                 var pool = allNodeTags
-                if let f = g["filter"] as? String, let re = cachedRegex(f) {
+                if let f = g["filter"] as? String {
+                    guard let re = cachedRegex(f) else {
+                        skippedGroups.insert(tag)
+                        continue
+                    }
                     pool = pool.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }
                 }
-                if let ex = g["excludeFilter"] as? String, let re = cachedRegex(ex) {
+                if let ex = g["excludeFilter"] as? String {
+                    guard let re = cachedRegex(ex) else {
+                        skippedGroups.insert(tag)
+                        continue
+                    }
                     pool = pool.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) == nil }
                 }
                 members += pool

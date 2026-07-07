@@ -59,6 +59,10 @@ enum ClashRuleImport {
             case "GEOIP":
                 let code = sanitize(arg.lowercased())
                 guard !code.isEmpty else { continue }
+                if isPrivateGeoIP(code) {
+                    sbRules.append(withAction(["ip_is_private": true], out))
+                    continue
+                }
                 let tag = "geoip-\(code)"
                 addRemoteGeo(tag, kind: "geoip", code: code, hasProxy: hasProxy, into: &ruleSetDefs, seen: &seenTags)
                 sbRules.append(withAction(["rule_set": [tag]], out))
@@ -115,8 +119,11 @@ enum ClashRuleImport {
         -> (rules: [[String: Any]], ruleSet: [[String: Any]], final: String?, groups: [[String: Any]])? {
         guard let data = try? Data(contentsOf: dir.appendingPathComponent("route.json")),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        return (obj["rules"] as? [[String: Any]] ?? [],
-                obj["rule_set"] as? [[String: Any]] ?? [],
+        let normalized = normalizePrivateGeoIP(
+            rules: obj["rules"] as? [[String: Any]] ?? [],
+            ruleSet: obj["rule_set"] as? [[String: Any]] ?? [])
+        return (normalized.rules,
+                normalized.ruleSet,
                 obj["final"] as? String,
                 obj["groups"] as? [[String: Any]] ?? [])
     }
@@ -136,6 +143,38 @@ enum ClashRuleImport {
         defs.append(["type": "remote", "tag": tag, "format": "binary", "url": url,
                      "download_detour": hasProxy ? "proxy" : "direct"])
         seen.insert(tag)
+    }
+
+    private nonisolated static func isPrivateGeoIP(_ code: String) -> Bool {
+        code == "private" || code == "lan"
+    }
+
+    private nonisolated static func normalizePrivateGeoIP(rules: [[String: Any]], ruleSet: [[String: Any]])
+        -> (rules: [[String: Any]], ruleSet: [[String: Any]]) {
+        let privateTags = Set(["geoip-private", "geoip-lan"])
+        let filteredRuleSet = ruleSet.filter { set in
+            guard let tag = set["tag"] as? String else { return true }
+            return !privateTags.contains(tag)
+        }
+        var normalizedRules: [[String: Any]] = []
+        for rule in rules {
+            guard let tags = rule["rule_set"] as? [String],
+                  tags.contains(where: { privateTags.contains($0) }) else {
+                normalizedRules.append(rule)
+                continue
+            }
+            let remaining = tags.filter { !privateTags.contains($0) }
+            if !remaining.isEmpty {
+                var kept = rule
+                kept["rule_set"] = remaining
+                normalizedRules.append(kept)
+            }
+            var privateRule = rule
+            privateRule.removeValue(forKey: "rule_set")
+            privateRule["ip_is_private"] = true
+            normalizedRules.append(privateRule)
+        }
+        return (normalizedRules, filteredRuleSet)
     }
 
     // MARK: Clash 规则体 → sing-box matcher

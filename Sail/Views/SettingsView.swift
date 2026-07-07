@@ -219,8 +219,7 @@ private struct SingBoxCard: View {
     @State private var portText = ""
     @State private var portError: String?
     @State private var domainRuleDrafts: [DomainDNSRuleDraft] = []
-    @State private var domainRuleError: String?
-    @State private var invalidDomainRuleIDs = Set<UUID>()
+    @State private var domainRuleErrorsByID: [UUID: String] = [:]
     @State private var tunGranted = false
     @State private var tunBusy = false
     @State private var showingTUN = false
@@ -330,38 +329,33 @@ private struct SingBoxCard: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 6)
                     } else {
-                        ForEach(domainRuleDrafts.indices, id: \.self) { index in
-                            HStack(spacing: 8) {
-                                Picker("", selection: Binding(
-                                    get: { domainRuleDrafts[index].provider },
-                                    set: { domainRuleDrafts[index].provider = $0 }
-                                )) {
+                        ForEach(domainRuleDrafts) { draft in
+                            let ruleID = draft.id
+                            HStack(alignment: .top, spacing: 8) {
+                                Picker("", selection: providerBinding(for: ruleID)) {
                                     ForEach(DNSProvider.allCases) { Text($0.label).tag($0) }
                                 }
                                 .pickerStyle(.menu)
                                 .labelsHidden()
                                 .frame(width: 120)
 
-                                TextField("example.com, internal.example.com", text: Binding(
-                                    get: { domainRuleDrafts[index].suffixText },
-                                    set: { domainRuleDrafts[index].suffixText = $0 }
-                                ))
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .invalidInputBorder(invalidDomainRuleIDs.contains(domainRuleDrafts[index].id))
-                                    .focused($focusedDomainRuleID, equals: domainRuleDrafts[index].id)
-                                    .onSubmit(commitDomainRules)
-                                    .onChange(of: domainRuleDrafts[index].suffixText) { _, _ in
-                                        invalidDomainRuleIDs.remove(domainRuleDrafts[index].id)
-                                        domainRuleError = nil
-                                    }
-                                    .onChange(of: domainRuleDrafts[index].provider) { _, _ in
-                                        invalidDomainRuleIDs.remove(domainRuleDrafts[index].id)
-                                        domainRuleError = nil
-                                    }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    TextField("example.com, internal.example.com", text: suffixTextBinding(for: ruleID))
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .invalidInputBorder(domainRuleErrorsByID[ruleID] != nil)
+                                        .focused($focusedDomainRuleID, equals: ruleID)
+                                        .onChange(of: draft.suffixText) { _, _ in
+                                            domainRuleErrorsByID.removeValue(forKey: ruleID)
+                                        }
+                                        .onChange(of: draft.provider) { _, _ in
+                                            domainRuleErrorsByID.removeValue(forKey: ruleID)
+                                        }
+                                    FieldError(text: domainRuleErrorsByID[ruleID])
+                                }
 
                                 Button {
-                                    deleteDomainRule(domainRuleDrafts[index].id)
+                                    deleteDomainRule(ruleID)
                                 } label: {
                                     Image(systemName: "trash")
                                 }
@@ -370,17 +364,9 @@ private struct SingBoxCard: View {
                                 .help("删除")
                             }
                         }
-                        if let domainRuleError {
-                            Label(domainRuleError, systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
                     }
                 }
                 .padding(16)
-                .onChange(of: focusedDomainRuleID) { old, new in
-                    if old != nil, new != old { commitDomainRules() }
-                }
                 Divider().padding(.leading, 16)
                 settingRow("GEO 数据", geoDesc) {
                     if geo.updating {
@@ -419,7 +405,6 @@ private struct SingBoxCard: View {
         }
         .onDisappear {
             commitPort()
-            commitDomainRules()
         }
         .onReceive(NotificationCenter.default.publisher(for: .settingsTextInputShouldResign)) { _ in
             portFocused = false
@@ -442,16 +427,26 @@ private struct SingBoxCard: View {
     }
 
     private func commitDomainRules() {
-        var invalid: [String] = []
-        var invalidIDs = Set<UUID>()
+        guard let rules = validatedDomainRuleDrafts(updateErrorState: true) else { return }
+        // 直接设置已验证的规则，跳过 normalizedDomainDNSRules 的重复验证
+        store.setDomainDNSRulesDirectly(rules)
+        domainRuleDrafts = store.domainDNSRules.map(DomainDNSRuleDraft.init(rule:))
+        domainRuleErrorsByID = [:]
+    }
+
+    private func validatedDomainRuleDrafts(updateErrorState: Bool) -> [DomainDNSRule]? {
+        var errors: [UUID: String] = [:]
         var rules: [DomainDNSRule] = []
         for draft in domainRuleDrafts {
             let text = draft.suffixText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
+            guard !text.isEmpty else {
+                errors[draft.id] = "不能为空"
+                continue
+            }
             let validation = SettingsStore.validatedDomainMatchers([draft.suffixText])
             guard validation.isValid else {
-                invalidIDs.insert(draft.id)
-                invalid.append(contentsOf: validation.invalid.isEmpty ? [draft.suffixText] : validation.invalid)
+                let invalid = validation.invalid.isEmpty ? [draft.suffixText] : validation.invalid
+                errors[draft.id] = "格式无效：\(invalid.prefix(3).joined(separator: ", "))"
                 continue
             }
             var rule = DomainDNSRule()
@@ -462,16 +457,16 @@ private struct SingBoxCard: View {
             rule.regexes = validation.regexes
             rules.append(rule)
         }
-        guard invalid.isEmpty else {
-            invalidDomainRuleIDs = invalidIDs
-            domainRuleError = "域名 DNS 规则格式无效：\(invalid.prefix(3).joined(separator: ", "))"
-            return
+        guard errors.isEmpty else {
+            if updateErrorState {
+                domainRuleErrorsByID = errors
+            }
+            return nil
         }
-        // 直接设置已验证的规则，跳过 normalizedDomainDNSRules 的重复验证
-        store.setDomainDNSRulesDirectly(rules)
-        domainRuleDrafts = store.domainDNSRules.map(DomainDNSRuleDraft.init(rule:))
-        invalidDomainRuleIDs = []
-        domainRuleError = nil
+        if updateErrorState {
+            domainRuleErrorsByID = [:]
+        }
+        return rules
     }
 
     private func deleteDomainRule(_ id: UUID) {
@@ -479,10 +474,25 @@ private struct SingBoxCard: View {
             focusedDomainRuleID = nil
         }
         domainRuleDrafts.removeAll { $0.id == id }
-        invalidDomainRuleIDs.remove(id)
-        commitDomainRules()
+        domainRuleErrorsByID.removeValue(forKey: id)
     }
-        domainRuleError = nil
+
+    private func providerBinding(for id: UUID) -> Binding<DNSProvider> {
+        Binding {
+            domainRuleDrafts.first { $0.id == id }?.provider ?? .system
+        } set: { provider in
+            guard let index = domainRuleDrafts.firstIndex(where: { $0.id == id }) else { return }
+            domainRuleDrafts[index].provider = provider
+        }
+    }
+
+    private func suffixTextBinding(for id: UUID) -> Binding<String> {
+        Binding {
+            domainRuleDrafts.first { $0.id == id }?.suffixText ?? ""
+        } set: { text in
+            guard let index = domainRuleDrafts.firstIndex(where: { $0.id == id }) else { return }
+            domainRuleDrafts[index].suffixText = text
+        }
     }
 
     private func installTUNService() {
