@@ -89,6 +89,17 @@ enum DNSProvider: String, CaseIterable, Identifiable, Codable {
             "server_port": 53,
         ]
     }
+
+    /// 是否适合作为 bootstrap DNS（不需要域名解析的 DNS）
+    /// Bootstrap DNS 用于解析其他 DNS 服务器的域名，因此不能自身依赖域名解析。
+    var isBootstrapSafe: Bool {
+        switch self {
+        case .system, .alidnsUdp, .dnspodUdp, .cloudflareUdp, .googleUdp:
+            return true  // 系统 DNS 和 UDP DNS 不需要域名解析
+        case .alidnsDoh, .dnspodDoh, .cloudflareDoh, .googleDoh:
+            return false  // DoH 需要先解析 DNS 服务器域名
+        }
+    }
 }
 
 /// 指定域名匹配使用指定 DNS。普通域名、*.domain、+.domain 都会转成 domain_regex。
@@ -258,6 +269,13 @@ final class SettingsStore {
     }
 
     func setBootstrapDNSProvider(_ provider: DNSProvider) {
+        // 验证是否适合作为 bootstrap DNS（防止循环依赖）
+        // Bootstrap DNS 用于解析其他 DNS 服务器的域名，不能自身依赖域名解析
+        guard provider.isBootstrapSafe else {
+            // DoH 需要先解析 DNS 服务器域名，不能作为 bootstrap DNS
+            // UI 层应该已经过滤了不合适的选项，这里是防御性检查
+            return
+        }
         guard provider != bootstrapDNSProvider else { return }
         bootstrapDNSProvider = provider
         save()

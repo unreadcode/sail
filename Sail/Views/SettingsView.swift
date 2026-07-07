@@ -297,9 +297,9 @@ private struct SingBoxCard: View {
                     .pickerStyle(.menu).labelsHidden().fixedSize()
                 }
                 Divider().padding(.leading, 16)
-                settingRow("引导 DNS", "用于解析 DNS 服务器域名和节点域名；建议保持系统 DNS，避免启动阶段循环依赖") {
+                settingRow("引导 DNS", "用于解析 DNS 服务器域名和节点域名；必须使用系统 DNS 或 UDP DNS，不能使用 DoH（避免循环依赖）") {
                     Picker("", selection: Binding(get: { store.bootstrapDNSProvider }, set: { store.setBootstrapDNSProvider($0) })) {
-                        ForEach(DNSProvider.allCases) { Text($0.label).tag($0) }
+                        ForEach(DNSProvider.allCases.filter(\.isBootstrapSafe)) { Text($0.label).tag($0) }
                     }
                     .pickerStyle(.menu).labelsHidden().fixedSize()
                 }

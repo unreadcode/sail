@@ -50,7 +50,6 @@ final class SubscriptionStore {
 
     private(set) var subscriptions: [Subscription] = []
     private(set) var busyIDs: Set<UUID> = []
-    private var resolvedURLCache: [UUID: URL] = [:]
     /// 当前选中的订阅 ID（决定节点 / 分组范围）。未显式选择时回退到第一个订阅。
     /// 节点选择不再存在这里——统一收敛到 ProxyGroupStore 的每订阅每组 override（见 ProxyTopology / ProxyGroupStore）。
     private(set) var selectedSubscriptionID: UUID?
@@ -263,19 +262,23 @@ final class SubscriptionStore {
         }
     }
 
+    /// 解析本地文件的 security-scoped bookmark 并返回 URL。
+    /// 不缓存 URL，因为 security-scoped 访问权限需要在调用方显式管理。
+    /// 调用方需要使用 startAccessingSecurityScopedResource() / stopAccessingSecurityScopedResource() 管理访问周期。
     private func localFileURL(for id: UUID, fallbackPath: String) throws -> URL {
-        if let cached = resolvedURLCache[id] { return cached }
         guard let idx = subscriptions.firstIndex(where: { $0.id == id }),
               let bookmark = subscriptions[idx].localFileBookmark else {
-            let url = URL(fileURLWithPath: fallbackPath)
-            resolvedURLCache[id] = url
-            return url
+            // 没有 bookmark，使用 fallback path（非沙盒场景）
+            return URL(fileURLWithPath: fallbackPath)
         }
+
         var stale = false
         let url = try URL(resolvingBookmarkData: bookmark,
                           options: [.withSecurityScope],
                           relativeTo: nil,
                           bookmarkDataIsStale: &stale)
+
+        // 如果 bookmark 已过期，更新它
         if stale {
             subscriptions[idx].localFileBookmark = try? url.bookmarkData(options: [.withSecurityScope],
                                                                          includingResourceValuesForKeys: nil,
@@ -283,16 +286,14 @@ final class SubscriptionStore {
             subscriptions[idx].localFilePath = url.path
             subscriptions[idx].url = url.path
             save()
-            resolvedURLCache.removeValue(forKey: id)
         }
-        resolvedURLCache[id] = url
+
         return url
     }
 
     func remove(_ id: UUID) {
         let wasActive = selectedSubscription?.id == id
         subscriptions.removeAll { $0.id == id }
-        resolvedURLCache.removeValue(forKey: id)
         clearSubrules(id)   // 清理导入规则缓存
         if selectedSubscriptionID == id {
             selectedSubscriptionID = nil

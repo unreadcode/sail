@@ -136,10 +136,16 @@ final class RuleStore {
 
     func moveVisible(_ visibleIDs: [UUID], fromOffsets: IndexSet, toOffset: Int) {
         let uniqueVisibleIDs = Set(visibleIDs)
-        guard uniqueVisibleIDs.count == visibleIDs.count else {
-            _ = ensureUniqueRuleIDs()
+        if uniqueVisibleIDs.count != visibleIDs.count {
+            // 检测到重复 ID，先修复数据
+            let repaired = ensureUniqueRuleIDs()
             save()
-            return
+            if repaired {
+                // ID 已修复，但本次操作的 visibleIDs 已失效（ID 已被重新生成）
+                // 不静默丢弃操作，而是返回让 UI 刷新后用户可重试
+                // TODO: 未来可考虑添加通知机制告知 UI 数据已修复
+                return
+            }
         }
         guard !visibleIDs.isEmpty else { return }
         var reorderedVisibleIDs = visibleIDs

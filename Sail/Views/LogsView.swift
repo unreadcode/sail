@@ -87,6 +87,12 @@ struct LogsView: View {
         paused ? pausedLogLines : runner.logLines
     }
 
+    /// 暂停期间累积的新日志数量
+    private var newLogCountDuringPause: Int {
+        guard paused, let pausedLast = pausedLogLines.last else { return 0 }
+        return runner.logLines.filter { $0.id > pausedLast.id }.count
+    }
+
     private var levelFiltered: [LogLine] {
         guard minLevel != .all else { return visibleLogLines }
         // 续行（无显式级别）继承上一行级别：否则 error 的多行堆栈会被当「信息」，筛「错误」时丢失关键细节。
@@ -149,6 +155,12 @@ struct LogsView: View {
                 Text("已暂停")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                if newLogCountDuringPause > 0 {
+                    Text("(\(newLogCountDuringPause) 条新日志)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .help("暂停期间有 \(newLogCountDuringPause) 条新日志，点击继续按钮查看")
+                }
             }
 
             Spacer()

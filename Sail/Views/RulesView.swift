@@ -394,13 +394,16 @@ private struct SubscriptionRulesView: View {
                 ruleListPlaceholder("未开启订阅规则", "到「设置 > 高级」开启「应用订阅自带规则」并刷新订阅后查看", system: "switch.2")
             } else if subscriptions.selectedSubscription == nil {
                 ruleListPlaceholder("未选择订阅", "选择一个 Clash/Stash 订阅后查看其导入规则", system: "tray")
-            } else if imported == nil {
-                ruleListPlaceholder("暂无订阅规则", "刷新当前订阅后会生成导入规则缓存", system: "arrow.triangle.branch")
             } else {
+                // 只要已选择订阅且开启导入，就始终显示 header（包含刷新按钮）
                 VStack(spacing: 0) {
                     header
                     Divider()
-                    if rows.isEmpty {
+                    if imported == nil {
+                        // 缓存不存在或已清空，显示空状态（刷新按钮仍在 header 中可用）
+                        ruleListPlaceholder("暂无订阅规则", "刷新当前订阅后会生成导入规则缓存", system: "arrow.triangle.branch")
+                    } else if rows.isEmpty {
+                        // 缓存存在但无规则
                         ruleListPlaceholder("暂无订阅规则", "当前订阅没有可展示的 rules", system: "tray")
                     } else {
                         list
