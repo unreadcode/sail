@@ -171,6 +171,8 @@ final class SettingsStore {
     private(set) var allowLan: Bool = false
     /// 静默启动：开 app 时不弹主窗，直接挂菜单栏（托盘）。
     private(set) var silentStart: Bool = false
+    /// 菜单栏图标旁显示实时上下行网速。
+    private(set) var menuBarTrafficEnabled: Bool = false
     /// 主题外观：系统 / 浅色 / 深色。
     private(set) var appearance: AppearanceMode = .system
     /// 系统代理开关（独立于 TUN）。
@@ -225,6 +227,12 @@ final class SettingsStore {
     func setSilentStart(_ value: Bool) {
         guard value != silentStart else { return }
         silentStart = value
+        save()
+    }
+
+    func setMenuBarTrafficEnabled(_ value: Bool) {
+        guard value != menuBarTrafficEnabled else { return }
+        menuBarTrafficEnabled = value
         save()
     }
 
@@ -548,6 +556,7 @@ final class SettingsStore {
             var mixedPort: Int = SettingsStore.defaultPort
             var allowLan: Bool = false
             var silentStart: Bool = false
+            var menuBarTrafficEnabled: Bool?
             var appearance: String = AppearanceMode.system.rawValue
             var systemProxyEnabled: Bool = false
             var tunEnabled: Bool = false
@@ -567,7 +576,8 @@ final class SettingsStore {
 
             init() {}
 
-            init(mixedPort: Int, allowLan: Bool, silentStart: Bool, appearance: String,
+            init(mixedPort: Int, allowLan: Bool, silentStart: Bool, menuBarTrafficEnabled: Bool,
+                 appearance: String,
                  systemProxyEnabled: Bool, tunEnabled: Bool, routeMode: String, dnsStrategy: String,
                  bootstrapDNSProvider: String, remoteDNSProvider: String, directDNSProvider: String,
                  domainDNSRules: [DomainDNSRule], kernelLogLevel: String, tun: TUNConfig,
@@ -576,6 +586,7 @@ final class SettingsStore {
                 self.mixedPort = mixedPort
                 self.allowLan = allowLan
                 self.silentStart = silentStart
+                self.menuBarTrafficEnabled = menuBarTrafficEnabled
                 self.appearance = appearance
                 self.systemProxyEnabled = systemProxyEnabled
                 self.tunEnabled = tunEnabled
@@ -599,6 +610,7 @@ final class SettingsStore {
                 mixedPort = try c.decodeIfPresent(Int.self, forKey: .mixedPort) ?? SettingsStore.defaultPort
                 allowLan = try c.decodeIfPresent(Bool.self, forKey: .allowLan) ?? false
                 silentStart = try c.decodeIfPresent(Bool.self, forKey: .silentStart) ?? false
+                menuBarTrafficEnabled = try c.decodeIfPresent(Bool.self, forKey: .menuBarTrafficEnabled)
                 appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? AppearanceMode.system.rawValue
                 systemProxyEnabled = try c.decodeIfPresent(Bool.self, forKey: .systemProxyEnabled) ?? false
                 tunEnabled = try c.decodeIfPresent(Bool.self, forKey: .tunEnabled) ?? false
@@ -626,6 +638,7 @@ final class SettingsStore {
         mixedPort = (1...65535).contains(p.app.mixedPort) ? p.app.mixedPort : Self.defaultPort
         allowLan = p.app.allowLan
         silentStart = p.app.silentStart
+        menuBarTrafficEnabled = p.app.menuBarTrafficEnabled ?? false
         appearance = AppearanceMode(rawValue: p.app.appearance) ?? .system
         routeMode = ProxyMode(rawValue: p.app.routeMode) ?? .rule
         dnsStrategy = Self.dnsStrategies.contains(p.app.dnsStrategy) ? p.app.dnsStrategy : "ipv4_only"
@@ -649,6 +662,7 @@ final class SettingsStore {
     private func save() {
         var p = Persisted()
         p.app = .init(mixedPort: mixedPort, allowLan: allowLan, silentStart: silentStart,
+                      menuBarTrafficEnabled: menuBarTrafficEnabled,
                       appearance: appearance.rawValue,
                       systemProxyEnabled: systemProxyEnabled, tunEnabled: tunEnabled,
                       routeMode: routeMode.rawValue, dnsStrategy: dnsStrategy,

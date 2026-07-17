@@ -189,6 +189,11 @@ private struct GeneralCard: View {
                     Toggle("", isOn: Binding(get: { store.silentStart }, set: { store.setSilentStart($0) }))
                         .labelsHidden().toggleStyle(.switch)
                 }
+                Divider().padding(.leading, 16)
+                settingRow("菜单栏实时网速", "在菜单栏图标旁显示当前上下行速率") {
+                    Toggle("", isOn: Binding(get: { store.menuBarTrafficEnabled }, set: { store.setMenuBarTrafficEnabled($0) }))
+                        .labelsHidden().toggleStyle(.switch)
+                }
             }
         }
         .onAppear { launchAtLogin = LoginItem.isEnabled }

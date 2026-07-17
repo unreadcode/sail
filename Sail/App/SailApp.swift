@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusItem: NSStatusItem?
     private let trayMenu = NSMenu()
     private weak var mainWindow: NSWindow?
+    private var trayTrafficTask: Task<Void, Never>?
 
     // 单实例文件锁：第一个实例持锁到进程退出（fd 故意不关）；进程死亡时 OS 自动释放，无残留。
     private var instanceLockFD: Int32 = -1
@@ -76,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationDidFinishLaunching(_ notification: Notification) {
         enforceSingleInstance()   // 兜底：万一 willFinishLaunching 没触发，这里在拉起内核前再拦一次
         setupStatusItem()
+        startTrayTrafficUpdates()
         SettingsStore.shared.applyAppearance()   // 恢复上次选择的主题外观
         // 收到「多余实例」的跨进程请求时，显示主窗（让用户从启动台再点时看到现有实例）
         DistributedNotificationCenter.default().addObserver(
@@ -127,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        trayTrafficTask?.cancel()
         KernelRunner.shared.terminateForAppExit()
     }
 
@@ -149,6 +152,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         item.button?.action = #selector(statusItemClicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem = item
+    }
+
+    private func startTrayTrafficUpdates() {
+        trayTrafficTask?.cancel()
+        trayTrafficTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                self?.updateTrayTrafficTitle()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    @MainActor
+    private func updateTrayTrafficTitle() {
+        guard let button = statusItem?.button else { return }
+        let settings = SettingsStore.shared
+        let runner = KernelRunner.shared
+        let monitor = TrafficMonitor.shared
+        guard settings.menuBarTrafficEnabled, runner.isRunning else {
+            if !button.title.isEmpty { button.title = "" }
+            return
+        }
+        button.title = " ↓\(Self.trayRate(monitor.down)) ↑\(Self.trayRate(monitor.up))"
+    }
+
+    private static func trayRate(_ bytesPerSec: Double) -> String {
+        let value = max(0, bytesPerSec)
+        if value < 1024 { return "\(Int(value.rounded()))B" }
+        let units = ["K", "M", "G", "T"]
+        var n = value / 1024
+        var i = 0
+        while n >= 1024, i < units.count - 1 {
+            n /= 1024
+            i += 1
+        }
+        let text = n < 10 ? String(format: "%.1f", n) : String(Int(n.rounded()))
+        return "\(text)\(units[i])"
     }
 
     /// 左键 → 显示主界面；右键 / Control+左键 → 弹托盘菜单。
