@@ -182,7 +182,7 @@ final class SettingsStore {
     private(set) var routeMode: ProxyMode = .rule
     /// DNS 解析策略：ipv4_only / prefer_ipv4 / prefer_ipv6。
     private(set) var dnsStrategy: String = "ipv4_only"
-    private(set) var remoteDNSProvider: DNSProvider = .alidnsDoh
+    private(set) var remoteDNSProvider: DNSProvider = .cloudflareDoh
     private(set) var directDNSProvider: DNSProvider = .system
     private(set) var bootstrapDNSProvider: DNSProvider = .system
     private(set) var domainDNSRules: [DomainDNSRule] = []
@@ -563,7 +563,7 @@ final class SettingsStore {
             var routeMode: String = ProxyMode.rule.rawValue
             var dnsStrategy: String = "ipv4_only"
             var bootstrapDNSProvider: String = DNSProvider.system.rawValue
-            var remoteDNSProvider: String = DNSProvider.alidnsDoh.rawValue
+            var remoteDNSProvider: String = DNSProvider.cloudflareDoh.rawValue
             var directDNSProvider: String = DNSProvider.system.rawValue
             var domainDNSRules: [DomainDNSRule] = []
             var kernelLogLevel: String = KernelLogLevel.info.rawValue
@@ -617,7 +617,7 @@ final class SettingsStore {
                 routeMode = try c.decodeIfPresent(String.self, forKey: .routeMode) ?? ProxyMode.rule.rawValue
                 dnsStrategy = try c.decodeIfPresent(String.self, forKey: .dnsStrategy) ?? "ipv4_only"
                 bootstrapDNSProvider = try c.decodeIfPresent(String.self, forKey: .bootstrapDNSProvider) ?? DNSProvider.system.rawValue
-                remoteDNSProvider = try c.decodeIfPresent(String.self, forKey: .remoteDNSProvider) ?? DNSProvider.alidnsDoh.rawValue
+                remoteDNSProvider = try c.decodeIfPresent(String.self, forKey: .remoteDNSProvider) ?? DNSProvider.cloudflareDoh.rawValue
                 directDNSProvider = try c.decodeIfPresent(String.self, forKey: .directDNSProvider) ?? DNSProvider.system.rawValue
                 domainDNSRules = try c.decodeIfPresent([DomainDNSRule].self, forKey: .domainDNSRules) ?? []
                 kernelLogLevel = try c.decodeIfPresent(String.self, forKey: .kernelLogLevel) ?? KernelLogLevel.info.rawValue
@@ -643,7 +643,7 @@ final class SettingsStore {
         routeMode = ProxyMode(rawValue: p.app.routeMode) ?? .rule
         dnsStrategy = Self.dnsStrategies.contains(p.app.dnsStrategy) ? p.app.dnsStrategy : "ipv4_only"
         bootstrapDNSProvider = DNSProvider(rawValue: p.app.bootstrapDNSProvider) ?? .system
-        remoteDNSProvider = DNSProvider(rawValue: p.app.remoteDNSProvider) ?? .alidnsDoh
+        remoteDNSProvider = DNSProvider(rawValue: p.app.remoteDNSProvider) ?? .cloudflareDoh
         directDNSProvider = DNSProvider(rawValue: p.app.directDNSProvider) ?? .system
         domainDNSRules = Self.normalizedDomainDNSRules(p.app.domainDNSRules)
         kernelLogLevel = KernelLogLevel(rawValue: p.app.kernelLogLevel) ?? .info
