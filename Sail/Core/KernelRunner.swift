@@ -751,7 +751,9 @@ final class KernelRunner {
             // 引导 DNS 只允许系统/UDP（isBootstrapSafe），按 IP 直连，无需再给它配 domain_resolver
             dnsServers.append(bootstrapProvider.server(tag: "bootstrap", domainResolver: nil))
         }
-        let remoteDetour = (dnsLoopsBack && hasProxy && remoteProvider != .system) ? proxyTag : nil
+        // 远程 DNS 有代理节点时一律经主选择器出站（不分 TUN / 系统代理），避免海外域名直连查询被污染、泄漏；
+        // 直连模式不走代理（此时 final 为 direct-dns，remote-dns 本也不用）。系统 DNS(type:local) 不支持 detour。
+        let remoteDetour = (hasProxy && mode != .direct && remoteProvider != .system) ? proxyTag : nil
         dnsServers.append(remoteProvider.server(tag: "remote-dns", detour: remoteDetour))
         dnsServers.append(effective(settings.directDNSProvider).server(tag: "direct-dns"))
 

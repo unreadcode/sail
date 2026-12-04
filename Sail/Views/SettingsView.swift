@@ -288,7 +288,7 @@ private struct SingBoxCard: View {
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
                 }
                 Divider().padding(.leading, 16)
-                settingRow("远程 DNS", "默认解析使用的 DNS；TUN 劫持且有代理节点时会跟随代理出站，减少污染和泄漏") {
+                settingRow("远程 DNS", "默认解析使用的 DNS；有代理节点时经代理出站（直连模式除外），减少污染和泄漏") {
                     Picker("", selection: Binding(get: { store.remoteDNSProvider }, set: { store.setRemoteDNSProvider($0) })) {
                         ForEach(DNSProvider.allCases) { Text($0.label).tag($0) }
                     }
