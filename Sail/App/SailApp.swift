@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Observation
 
 @main
 struct SailApp: App {
@@ -25,7 +26,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusItem: NSStatusItem?
     private let trayMenu = NSMenu()
     private weak var mainWindow: NSWindow?
-    private var trayTrafficTask: Task<Void, Never>?
 
     // 单实例文件锁：第一个实例持锁到进程退出（fd 故意不关）；进程死亡时 OS 自动释放，无残留。
     private var instanceLockFD: Int32 = -1
@@ -77,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationDidFinishLaunching(_ notification: Notification) {
         enforceSingleInstance()   // 兜底：万一 willFinishLaunching 没触发，这里在拉起内核前再拦一次
         setupStatusItem()
-        startTrayTrafficUpdates()
+        observeTrayTraffic()
         SettingsStore.shared.applyAppearance()   // 恢复上次选择的主题外观
         // 收到「多余实例」的跨进程请求时，显示主窗（让用户从启动台再点时看到现有实例）
         DistributedNotificationCenter.default().addObserver(
@@ -129,7 +129,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        trayTrafficTask?.cancel()
         KernelRunner.shared.terminateForAppExit()
     }
 
@@ -146,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let icon = NSImage(systemSymbolName: "sailboat.fill", accessibilityDescription: "Sail")
         icon?.isTemplate = true   // 跟随菜单栏明暗自动反色，保证可见
         item.button?.image = icon
+        item.button?.imagePosition = .imageLeft   // 开启网速时图标在左、文字在右
         trayMenu.delegate = self  // 打开前动态重建，刷新勾选状态
         // 不设 item.menu（否则左右键都弹菜单）。改为按钮 action：左键呼出主界面，右键弹菜单。
         item.button?.target = self
@@ -154,41 +154,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusItem = item
     }
 
-    private func startTrayTrafficUpdates() {
-        trayTrafficTask?.cancel()
-        trayTrafficTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                self?.updateTrayTrafficTitle()
-                try? await Task.sleep(for: .seconds(1))
-            }
+    /// 菜单栏网速：观察驱动而非定时轮询。
+    /// 读到的可观察属性（开关 / 内核状态 / 上下行）任一变化才刷新；关掉开关时只依赖开关本身，
+    /// 不再每秒空转唤醒主线程。TrafficMonitor 的 /traffic 流每秒推一帧，故开启时刷新节奏仍是 1s。
+    private func observeTrayTraffic() {
+        withObservationTracking {
+            updateTrayTrafficTitle()
+        } onChange: { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in self.observeTrayTraffic() }   // onChange 只触发一次，须重新登记
         }
     }
 
-    @MainActor
     private func updateTrayTrafficTitle() {
         guard let button = statusItem?.button else { return }
-        let settings = SettingsStore.shared
-        let runner = KernelRunner.shared
-        let monitor = TrafficMonitor.shared
-        guard settings.menuBarTrafficEnabled, runner.isRunning else {
+        guard SettingsStore.shared.menuBarTrafficEnabled, KernelRunner.shared.isRunning else {
             if !button.title.isEmpty { button.title = "" }
             return
         }
-        button.title = " ↓\(Self.trayRate(monitor.down)) ↑\(Self.trayRate(monitor.up))"
+        let monitor = TrafficMonitor.shared
+        let text = " ↓\(Self.trayRate(monitor.down)) ↑\(Self.trayRate(monitor.up))"
+        // 等宽字体 + 定长格式：每帧宽度恒定，托盘项不随数值左右抖动、不推挤相邻菜单栏图标。
+        button.attributedTitle = NSAttributedString(string: text, attributes: [.font: Self.trayFont])
     }
 
-    private static func trayRate(_ bytesPerSec: Double) -> String {
-        let value = max(0, bytesPerSec)
-        if value < 1024 { return "\(Int(value.rounded()))B" }
-        let units = ["K", "M", "G", "T"]
-        var n = value / 1024
+    private static let trayFont: NSFont = {
+        let size = NSFont.menuBarFont(ofSize: 0).pointSize - 2
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }()
+
+    /// 速率 → 恒为 4 个字符（3 位数值 + 单位），如 "  0B"、"999B"、"1.0K"、" 35K"、"128M"。
+    /// 进位按「显示后的值」判断：≥999.5 会显示成 4 位数，提前进到下一单位（1000K → 1.0M）；
+    /// 9.95 起显示为整数，避免 "%.1f" 把 9.96 印成 "10.0" 多出一位。
+    nonisolated static func trayRate(_ bytesPerSec: Double) -> String {
+        let units = ["B", "K", "M", "G", "T"]
+        var n = bytesPerSec.isFinite ? max(0, bytesPerSec) : 0
         var i = 0
-        while n >= 1024, i < units.count - 1 {
-            n /= 1024
-            i += 1
-        }
-        let text = n < 10 ? String(format: "%.1f", n) : String(Int(n.rounded()))
-        return "\(text)\(units[i])"
+        while n >= 999.5, i < units.count - 1 { n /= 1024; i += 1 }
+        let digits = (i > 0 && n < 9.95) ? String(format: "%.1f", n) : String(Int(n.rounded()))
+        return String(repeating: " ", count: max(0, 3 - digits.count)) + digits + units[i]
     }
 
     /// 左键 → 显示主界面；右键 / Control+左键 → 弹托盘菜单。
