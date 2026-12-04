@@ -7,7 +7,7 @@
 import Foundation
 import os
 
-let kHelperVersion = "7"   // helper 自身版本：改 helper 行为时 +1，app 据此判旧并自动重装（7：root 配置清洗 + 工作目录固定）
+let kHelperVersion = "8"   // helper 自身版本：改 helper 行为时 +1，app 据此判旧并自动重装（8：清洗黑名单补齐 sing-box 1.14 写路径字段）
 let kSocketPath = "/var/run/com.unreadcode.Sail.helper.sock"
 let kSupportDir = "/Library/Application Support/Sail"
 let kSingBoxPath = kSupportDir + "/sing-box"      // root 所有的可信副本
@@ -156,7 +156,7 @@ func stopSingBox() {
 //  - 内核工作目录固定为 kSupportDir（-D），相对路径只落在 root-only 目录里；
 //  - 已知的 root 写入点改写到 kSupportDir 下的固定文件名；
 //  - 会以 root 写目录或执行外部程序的字段 / 出站类型直接拒绝（Sail 自身从不生成它们）。
-// 这是黑名单：sing-box 新版本若新增写路径字段，需在此补充并提升 kHelperVersion。
+// 这是黑名单：sing-box 新版本若新增写路径字段，需在此补充并提升 kHelperVersion（已核对至 1.14.7）。
 
 /// 出现即拒绝的键（在配置任意层级）：会以 root 写目录/文件或执行外部程序。
 let kDeniedKeys: Set<String> = [
@@ -165,7 +165,15 @@ let kDeniedKeys: Set<String> = [
     "config_path",      // derp 服务配置（会写入）
     "executable_path",  // tor 可执行文件 → root 执行任意程序
     "torrc",
+    "state_directory",    // tailscale 状态目录
+    "taildrop_directory", // tailscale 接收文件目录（1.14+）
+    "pid_file",           // network namespace（1.14+）
+    "usages_path",        // ccm / ocm 服务用量统计（1.14+）
+    "credential_path",    // ccm / ocm 服务会回写刷新后的凭据（1.14+）
 ]
+/// 出现即拒绝的顶层段（非空时）：services 会以 root 起额外服务（API 远控、DNS resolved、USB/IP 等），
+/// network_namespaces 会改动系统网络命名空间；Sail 自身都不生成。
+let kDeniedSections: Set<String> = ["services", "network_namespaces"]
 /// 出现即拒绝的出站 / 端点类型。
 let kDeniedTypes: Set<String> = ["tor"]
 
@@ -194,6 +202,11 @@ func sanitizeConfig(_ json: String) -> (String?, [String], String?) {
                 return (nil, [], "配置含 root 下不允许的 \(section) 类型 \(t)，已拒绝")
             }
         }
+    }
+
+    for section in kDeniedSections {
+        if let arr = root[section] as? [Any], !arr.isEmpty { return (nil, [], "配置含 root 下不允许的 \(section) 段，已拒绝") }
+        if let obj = root[section] as? [String: Any], !obj.isEmpty { return (nil, [], "配置含 root 下不允许的 \(section) 段，已拒绝") }
     }
 
     var notes: [String] = []

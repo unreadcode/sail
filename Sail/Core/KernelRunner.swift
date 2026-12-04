@@ -715,6 +715,10 @@ final class KernelRunner {
             if !t.interfaceName.isEmpty { tunIn["interface_name"] = t.interfaceName }
             let cidrs = t.excludeCIDR.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
             if !cidrs.isEmpty { tunIn["route_exclude_address"] = cidrs }
+            // sing-box 1.14 起 auto_route 时 dns_mode 默认 hijack：自动把 TUN 设为网卡 DNS 并劫持其 53 端口。
+            // 用户关闭「DNS 劫持」时须显式 disabled，否则开关失效（DNS 仍被内核接管）。开启时沿用默认 hijack，
+            // 与下方 route 的 hijack-dns 规则互补。
+            if !t.dnsHijack { tunIn["dns_mode"] = "disabled" }
             inbounds.append(tunIn)
         }
 
@@ -810,6 +814,12 @@ final class KernelRunner {
             route["rule_set"] = sets
         }
 
+        // sing-box 1.14：remote rule_set 的 `download_detour` 已废弃（1.16 移除）→ 统一迁移为内联 `http_client.detour`。
+        // 放在所有 rule_set 汇总之后做一次，覆盖内置 geo、订阅导入、用户规则集各来源。
+        if let sets = route["rule_set"] as? [[String: Any]] {
+            route["rule_set"] = sets.map(Self.migrateDownloadDetour)
+        }
+
         // 进程解析开关：sing-box 仅当路由里存在「进程匹配」条件时，才会逐连接解析进程名。
         // 加一条永不命中的哨兵规则（无进程叫这名），只为打开解析，让流量页「应用」维度有数据；
         // 放最后且 action 为 route→direct，永不命中故不影响实际分流。
@@ -821,6 +831,15 @@ final class KernelRunner {
 
         // 最后一步：用户 Mixin 深合并覆盖（启用时）。放在最后，可覆盖以上任意生成字段。
         return applyMixin ? MixinStore.shared.apply(to: config) : config
+    }
+
+    /// `download_detour: X` → `http_client: {detour: X}`（已有 http_client 则保留、只去掉旧字段）。
+    nonisolated static func migrateDownloadDetour(_ set: [String: Any]) -> [String: Any] {
+        guard let detour = set["download_detour"] as? String else { return set }
+        var s = set
+        s.removeValue(forKey: "download_detour")
+        if s["http_client"] == nil { s["http_client"] = ["detour": detour] }
+        return s
     }
 
     /// 用「给定 Mixin 文本」合并后的配置跑一次 `sing-box check`；nil=通过，否则返回错误信息。
