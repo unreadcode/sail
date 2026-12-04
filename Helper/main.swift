@@ -7,7 +7,7 @@
 import Foundation
 import os
 
-let kHelperVersion = "6"   // helper 自身版本：改 helper 行为时 +1，app 据此判旧并自动重装（6：stop 兜底扫掉 root 内核孤儿）
+let kHelperVersion = "7"   // helper 自身版本：改 helper 行为时 +1，app 据此判旧并自动重装（7：root 配置清洗 + 工作目录固定）
 let kSocketPath = "/var/run/com.unreadcode.Sail.helper.sock"
 let kSupportDir = "/Library/Application Support/Sail"
 let kSingBoxPath = kSupportDir + "/sing-box"      // root 所有的可信副本
@@ -150,7 +150,79 @@ func stopSingBox() {
     sweepStrayRootKernels()   // 兜底：pid 跟踪不到的孤儿（helper 重装/重启遗留）也清掉，否则它一直占 7890
 }
 
-func startSingBox(_ configJSON: String) -> (Bool, String) {
+// MARK: 配置清洗（root 信任边界）
+// socket 只认安装者 uid，但该用户下任意进程都能连；Mixin 也允许用户写任意 JSON。若原样以 root 运行，
+// 配置里的路径字段就成了「免密 root 写任意文件 / 执行任意程序」的通道。故 helper 在写配置前强制清洗：
+//  - 内核工作目录固定为 kSupportDir（-D），相对路径只落在 root-only 目录里；
+//  - 已知的 root 写入点改写到 kSupportDir 下的固定文件名；
+//  - 会以 root 写目录或执行外部程序的字段 / 出站类型直接拒绝（Sail 自身从不生成它们）。
+// 这是黑名单：sing-box 新版本若新增写路径字段，需在此补充并提升 kHelperVersion。
+
+/// 出现即拒绝的键（在配置任意层级）：会以 root 写目录/文件或执行外部程序。
+let kDeniedKeys: Set<String> = [
+    "data_directory",   // acme 证书目录、tor 数据目录
+    "cache_path",       // ssm-api 服务缓存
+    "config_path",      // derp 服务配置（会写入）
+    "executable_path",  // tor 可执行文件 → root 执行任意程序
+    "torrc",
+]
+/// 出现即拒绝的出站 / 端点类型。
+let kDeniedTypes: Set<String> = ["tor"]
+
+/// 清洗配置。返回 (清洗后的 JSON, 给用户看的改写说明) 或错误。
+func sanitizeConfig(_ json: String) -> (String?, [String], String?) {
+    guard let d = json.data(using: .utf8),
+          var root = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else {
+        return (nil, [], "invalid config json")
+    }
+    // 1) 递归找禁用键
+    func findDenied(_ v: Any, _ path: String) -> String? {
+        if let o = v as? [String: Any] {
+            for (k, x) in o {
+                if kDeniedKeys.contains(k) { return path + "." + k }
+                if let hit = findDenied(x, path + "." + k) { return hit }
+            }
+        } else if let a = v as? [Any] {
+            for (i, x) in a.enumerated() { if let hit = findDenied(x, "\(path)[\(i)]") { return hit } }
+        }
+        return nil
+    }
+    if let hit = findDenied(root, "") { return (nil, [], "配置含 root 下不允许的字段 \(hit)，已拒绝") }
+    for section in ["outbounds", "endpoints"] {
+        for case let o as [String: Any] in (root[section] as? [Any] ?? []) {
+            if let t = o["type"] as? String, kDeniedTypes.contains(t) {
+                return (nil, [], "配置含 root 下不允许的 \(section) 类型 \(t)，已拒绝")
+            }
+        }
+    }
+
+    var notes: [String] = []
+    // 2) log.output：内核输出已由 helper 经管道写入 kernel.log，不允许另写文件
+    if var log = root["log"] as? [String: Any], log["output"] != nil {
+        log.removeValue(forKey: "output"); root["log"] = log
+        notes.append("已忽略 log.output（TUN 模式内核日志固定写入 kernel.log）")
+    }
+    // 3) experimental 下的写入点改写到工作目录内的固定名字
+    if var exp = root["experimental"] as? [String: Any] {
+        if var cf = exp["cache_file"] as? [String: Any] {
+            if let p = cf["path"] as? String, p != "cache.db" {
+                notes.append("cache_file.path 已改写为工作目录内 cache.db")
+            }
+            cf["path"] = "cache.db"; exp["cache_file"] = cf
+        }
+        if var api = exp["clash_api"] as? [String: Any], let ui = api["external_ui"] as? String {
+            if ui != "ui" { notes.append("clash_api.external_ui 已改写为工作目录内 ui") }
+            api["external_ui"] = "ui"; exp["clash_api"] = api
+        }
+        root["experimental"] = exp
+    }
+    guard let out = try? JSONSerialization.data(withJSONObject: root) else { return (nil, [], "配置序列化失败") }
+    return (String(decoding: out, as: UTF8.self), notes, nil)
+}
+
+func startSingBox(_ rawConfig: String) -> (Bool, String) {
+    let (cleaned, notes, err) = sanitizeConfig(rawConfig)
+    guard let configJSON = cleaned else { return (false, err ?? "配置无效") }
     // 可信二进制必须存在且属主为 root —— 杜绝「用户换二进制再骗授权」
     var st = stat()
     guard stat(kSingBoxPath, &st) == 0 else { return (false, "内核未安装到特权目录") }
@@ -178,6 +250,7 @@ func startSingBox(_ configJSON: String) -> (Bool, String) {
     }
 
     LogWriter.shared.reset()   // 每次启动开一份全新日志
+    for n in notes { LogWriter.shared.append(Array("[helper] \(n)\n".utf8)) }
 
     var fa: posix_spawn_file_actions_t?
     posix_spawn_file_actions_init(&fa)
@@ -189,7 +262,7 @@ func startSingBox(_ configJSON: String) -> (Bool, String) {
 
     var pid: pid_t = 0
     let argv: [UnsafeMutablePointer<CChar>?] =
-        [strdup(kSingBoxPath), strdup("run"), strdup("-c"), strdup(kConfigPath), nil]
+        [strdup(kSingBoxPath), strdup("run"), strdup("-c"), strdup(kConfigPath), strdup("-D"), strdup(kSupportDir), nil]
     defer { for p in argv where p != nil { free(p) } }
     let rc = posix_spawn(&pid, kSingBoxPath, &fa, nil, argv, environ)
     // 紧跟 spawn 成功立刻记录 pid（在 close(writeFD) 之前），把「子进程已在跑但 helper 仍以为 pid=0」的窗口压到最小：
@@ -237,7 +310,11 @@ func handle(_ line: String) -> String {
             return "{\"ok\":false,\"error\":\"invalid config json\"}\n"
         }
         let (ok, err) = startSingBox(cfg)
-        return ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"\(err)\"}\n"
+        if ok { return "{\"ok\":true}\n" }
+        // err 可能含用户配置里的键名（引号等），必须经序列化转义，不能直接拼进 JSON
+        let body = (try? JSONSerialization.data(withJSONObject: ["ok": false, "error": err]))
+            .map { String(decoding: $0, as: UTF8.self) } ?? "{\"ok\":false,\"error\":\"start failed\"}"
+        return body + "\n"
     default:
         return "{\"ok\":false,\"error\":\"unknown cmd\"}\n"
     }
