@@ -735,21 +735,30 @@ final class KernelRunner {
         // DNS 解析策略：sing-box 全局配置，所有模式生效（默认 ipv4_only）。
         // TUN 通告 IPv6 后 macOS 会优先走 IPv6，但直连/代理常无可用 IPv6 出口 →
         // 连上却无数据；ipv4_only 只给 IPv4 可规避，需要 IPv6 的用户可改 prefer_*。
+        // TUN + DNS 劫持下「系统 DNS」会回环：sing-box 1.14 起 auto_route 默认 dns_mode=hijack，
+        // 把 TUN 设成网卡 DNS；type:local 走系统解析器 → 查询又进 TUN 被劫持 → 回到内核自己，
+        // 节点域名 / 国内域名全部解析失败，开 TUN 即断网。此时把「系统 DNS」换成按 IP 直连的
+        // 阿里 UDP（223.5.5.5，不依赖任何域名解析，内核出站绑物理网卡不进 TUN）。
+        let dnsLoopsBack = isTun && settings.tun.dnsHijack
+        func effective(_ p: DNSProvider) -> DNSProvider { (dnsLoopsBack && p == .system) ? .alidnsUdp : p }
+        let bootstrapProvider = effective(settings.bootstrapDNSProvider)
+        let remoteProvider = effective(settings.remoteDNSProvider)
+
         var dnsServers: [[String: Any]] = []
-        if settings.bootstrapDNSProvider == .system {
+        if bootstrapProvider == .system {
             dnsServers.append(["tag": "bootstrap", "type": "local"])
         } else {
-            dnsServers.append(["tag": "bootstrap-local", "type": "local"])
-            dnsServers.append(settings.bootstrapDNSProvider.server(tag: "bootstrap", domainResolver: "bootstrap-local"))
+            // 引导 DNS 只允许系统/UDP（isBootstrapSafe），按 IP 直连，无需再给它配 domain_resolver
+            dnsServers.append(bootstrapProvider.server(tag: "bootstrap", domainResolver: nil))
         }
-        let remoteDetour = (isTun && settings.tun.dnsHijack && hasProxy && settings.remoteDNSProvider != .system) ? proxyTag : nil
-        dnsServers.append(settings.remoteDNSProvider.server(tag: "remote-dns", detour: remoteDetour))
-        dnsServers.append(settings.directDNSProvider.server(tag: "direct-dns"))
+        let remoteDetour = (dnsLoopsBack && hasProxy && remoteProvider != .system) ? proxyTag : nil
+        dnsServers.append(remoteProvider.server(tag: "remote-dns", detour: remoteDetour))
+        dnsServers.append(effective(settings.directDNSProvider).server(tag: "direct-dns"))
 
         var dnsRules: [[String: Any]] = []
         for (index, rule) in settings.domainDNSRules.enumerated() {
             let tag = "domain-rule-dns-\(index + 1)"
-            dnsServers.append(rule.provider.server(tag: tag))
+            dnsServers.append(effective(rule.provider).server(tag: tag))
             dnsRules.append(["domain_regex": rule.regexes, "server": tag])
         }
 
