@@ -110,7 +110,9 @@ enum ClashRuleImport {
             let ctype = (g["type"] as? String ?? "select").lowercased()
             var gd: [String: Any] = [
                 "tag": name,
-                "type": ctype == "select" ? "selector" : "urltest",   // url-test/fallback/load-balance → urltest
+                // select → selector；relay（链式：按顺序逐跳）→ relay，由 ProxyTopology 展开成 detour 链；
+                // url-test/fallback/load-balance → urltest
+                "type": ctype == "select" ? "selector" : (ctype == "relay" ? "relay" : "urltest"),
                 "members": (g["proxies"] as? [Any])?.compactMap { $0 as? String } ?? [],
                 "useAll": !((g["use"] as? [Any])?.isEmpty ?? true) || (g["include-all"] as? Bool == true),
             ]

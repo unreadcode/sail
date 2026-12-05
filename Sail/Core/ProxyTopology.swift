@@ -187,16 +187,21 @@ enum ProxyTopology {
             return Result(outbounds: [], master: "direct", groupOutbounds: [], protoByTag: [:], hasNodes: false)
         }
         var groupOuts: [[String: Any]]
+        var relayOuts: [[String: Any]] = []
         var master: String
         if !importedGroups.isEmpty {
-            groupOuts = groupOutbounds(importedGroups, allNodeTags: nodeTags, nameToTag: nameToTag,
-                                       overrides: overrides, healthCheckURL: healthCheckURL)
+            var nodeByTag: [String: [String: Any]] = [:]
+            for o in nodeOuts { if let t = o["tag"] as? String { nodeByTag[t] = o } }
+            (groupOuts, relayOuts) = groupAndRelayOutbounds(importedGroups, allNodeTags: nodeTags, nameToTag: nameToTag,
+                                                            nodeOutboundsByTag: nodeByTag,
+                                                            overrides: overrides, healthCheckURL: healthCheckURL)
             if groupOuts.isEmpty {
                 groupOuts = synthesizedGroups(nodeTags: nodeTags, overrides: overrides, healthCheckURL: healthCheckURL)
                 master = masterTag
             } else {
                 // master 必须指向实际存在的组：优先用 importedFinal（若存在），否则用第一个实际输出的组。
-                let actualGroupTags = Set(groupOuts.compactMap { $0["tag"] as? String })
+                // relay 链也算（MATCH 可直接指向 relay 组）。
+                let actualGroupTags = Set((groupOuts + relayOuts).compactMap { $0["tag"] as? String })
                 master = importedFinal.flatMap { actualGroupTags.contains($0) ? $0 : nil }
                     ?? groupOuts.first?["tag"] as? String
                     ?? masterTag
@@ -205,8 +210,132 @@ enum ProxyTopology {
             groupOuts = synthesizedGroups(nodeTags: nodeTags, overrides: overrides, healthCheckURL: healthCheckURL)
             master = masterTag
         }
-        return Result(outbounds: nodeOuts + groupOuts, master: master,
+        // relay 链的末跳是真实节点出站：给 relay 组名标上末跳协议，供 UI 成员显示。
+        for o in relayOuts {
+            if let t = o["tag"] as? String, let p = (o["type"] as? String)?.lowercased() { protoByTag[t] = p }
+        }
+        var nodesResolved = nodeOuts
+        resolveDetours(&nodesResolved, nameToTag: nameToTag,
+                       otherTags: Set((groupOuts + relayOuts).compactMap { $0["tag"] as? String }),
+                       others: relayOuts + groupOuts)
+        return Result(outbounds: nodesResolved + relayOuts + groupOuts, master: master,
                       groupOutbounds: groupOuts, protoByTag: protoByTag, hasNodes: true)
+    }
+
+    // MARK: 链式代理（detour）
+
+    /// 把节点出站里的 `detour`（订阅里的前置名：Clash `dialer-proxy` / sing-box `detour`）映射成实际 tag：
+    /// 节点名 → 唯一化后的节点 tag；组 / relay 名原样（组 tag 即组名）。目标不存在、或会成环
+    /// （前置组里又含自己，sing-box 起不来）→ 去掉 detour，退化为直接拨号，不让整份配置崩。
+    nonisolated static func resolveDetours(_ nodeOuts: inout [[String: Any]], nameToTag: [String: String],
+                                           otherTags: Set<String>, others: [[String: Any]]) {
+        for i in nodeOuts.indices {
+            guard let raw = nodeOuts[i]["detour"] as? String else { continue }
+            let target = nameToTag[raw] ?? (otherTags.contains(raw) ? raw : nil)
+            if let target, target != nodeOuts[i]["tag"] as? String {
+                nodeOuts[i]["detour"] = target
+            } else {
+                nodeOuts[i]["detour"] = nil
+            }
+        }
+        // 成环检测：边 = detour + 组成员。逐个检查「从前置出发能否回到自己」，能则断开该 detour。
+        var edges: [String: [String]] = [:]
+        func addEdges(_ o: [String: Any]) {
+            guard let t = o["tag"] as? String else { return }
+            var e = (o["outbounds"] as? [String]) ?? []
+            if let d = o["detour"] as? String { e.append(d) }
+            edges[t] = e
+        }
+        for o in others { addEdges(o) }
+        for o in nodeOuts { addEdges(o) }
+        func reaches(_ from: String, _ target: String) -> Bool {
+            var stack = [from], seen = Set<String>()
+            while let cur = stack.popLast() {
+                if cur == target { return true }
+                guard seen.insert(cur).inserted else { continue }
+                stack += edges[cur] ?? []
+            }
+            return false
+        }
+        for i in nodeOuts.indices {
+            guard let tag = nodeOuts[i]["tag"] as? String, let d = nodeOuts[i]["detour"] as? String else { continue }
+            if reaches(d, tag) {
+                nodeOuts[i]["detour"] = nil
+                edges[tag] = edges[tag]?.filter { $0 != d }
+            }
+        }
+    }
+
+    /// Clash relay 组 → sing-box detour 链（sing-box 没有 relay 类型）。
+    /// relay `[A, B, C]` = 本机 → A → B → C → 目标：A 原样引用（可为节点或组），B、C 各复制一份节点出站，
+    /// B 副本 detour=A、C 副本 detour=B，末跳副本的 tag 就用 relay 组名，规则/父组照常按组名指向它。
+    /// 第 2 跳起必须是节点（组上没法挂 detour）；不满足 → nil（该 relay 组被跳过）。
+    nonisolated static func relayChain(tag: String, hops rawHops: [String],
+                                       nodeOutboundsByTag: [String: [String: Any]],
+                                       usedTags: Set<String>) -> (head: String, outbounds: [[String: Any]])? {
+        let hops = rawHops.filter { $0 != SpecialOutbound.direct }
+        guard let head = hops.first else { return nil }
+        if hops.count == 1 {
+            guard var ob = nodeOutboundsByTag[head] else { return nil }
+            ob["tag"] = tag
+            return (head, [ob])
+        }
+        var outs: [[String: Any]] = []
+        var used = usedTags
+        var prev = head
+        for i in 1..<hops.count {
+            guard var ob = nodeOutboundsByTag[hops[i]] else { return nil }
+            var hopTag = tag
+            if i < hops.count - 1 {
+                let base = "\(tag) [\(i)]"
+                hopTag = base
+                var n = 2
+                while used.contains(hopTag) { hopTag = "\(base) \(n)"; n += 1 }
+            }
+            used.insert(hopTag)
+            ob["tag"] = hopTag
+            ob["detour"] = prev
+            outs.append(ob)
+            prev = hopTag
+        }
+        return (head, outs)
+    }
+
+    /// 给独立测速实例用：节点转出站（tag = `n{i}`），并把 detour 指向的前置**节点**一并补进来（tag = `d{k}`，
+    /// 递归支持多级前置），使测出的是整条链的延迟。前置是组（测速实例里没有组）或找不到 → 去掉 detour，只测本跳。
+    nonisolated static func standaloneOutbounds(_ nodes: [ProxyNode], pool: [ProxyNode]) -> [[String: Any]] {
+        func decode(_ n: ProxyNode) -> [String: Any]? {
+            guard let data = n.outboundJSON.data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
+        var byName: [String: ProxyNode] = [:]
+        for n in pool + nodes where byName[n.label] == nil { byName[n.label] = n }
+        var deps: [[String: Any]] = []
+        var depTag: [String: String] = [:]   // 前置节点名 → d{k}
+        var visiting = Set<String>()
+        func resolve(_ name: String) -> String? {
+            if let t = depTag[name] { return t }
+            guard !visiting.contains(name), visiting.count < 8,
+                  let node = byName[name], var ob = decode(node) else { return nil }
+            visiting.insert(name); defer { visiting.remove(name) }
+            ob["detour"] = (ob["detour"] as? String).flatMap(resolve)
+            let t = "d\(deps.count)"
+            ob["tag"] = t
+            depTag[name] = t
+            deps.append(ob)
+            return t
+        }
+        var outs: [[String: Any]] = []
+        for (i, node) in nodes.enumerated() {
+            guard var ob = decode(node) else { continue }
+            ob["tag"] = "n\(i)"
+            if let d = ob["detour"] as? String {
+                visiting = [node.label]
+                ob["detour"] = resolve(d)
+            }
+            outs.append(ob)
+        }
+        return outs + deps
     }
 
     /// 合成默认组（机场没给 proxy-groups 时）：
@@ -278,9 +407,22 @@ enum ProxyTopology {
     nonisolated static func groupOutbounds(_ groups: [[String: Any]], allNodeTags: [String], nameToTag: [String: String],
                                            overrides: [String: String] = [:],
                                            healthCheckURL: String = SettingsStore.defaultLatencyTestURL) -> [[String: Any]] {
+        groupAndRelayOutbounds(groups, allNodeTags: allNodeTags, nameToTag: nameToTag,
+                               overrides: overrides, healthCheckURL: healthCheckURL).groups
+    }
+
+    /// 同 `groupOutbounds`，另返回 relay 组展开的 detour 链出站（不是分组，不进分组 UI；见 `relayChain`）。
+    nonisolated static func groupAndRelayOutbounds(_ groups: [[String: Any]], allNodeTags: [String], nameToTag: [String: String],
+                                                   nodeOutboundsByTag: [String: [String: Any]] = [:],
+                                                   overrides: [String: String] = [:],
+                                                   healthCheckURL: String = SettingsStore.defaultLatencyTestURL)
+        -> (groups: [[String: Any]], relays: [[String: Any]]) {
         let groupTags = Set(groups.compactMap { $0["tag"] as? String })
         var outs: [[String: Any]] = []
         var skippedGroups: Set<String> = []  // 记录被跳过的组
+        var relays: [String: (head: String, outbounds: [[String: Any]])] = [:]
+        var relayOrder: [String] = []
+        let usedTags = Set(allNodeTags).union(groupTags)
 
         // 第一遍：构建所有组，记录被跳过的
         for g in groups {
@@ -316,6 +458,20 @@ enum ProxyTopology {
             }
             // 去重保序
             members = orderedUnique(members)
+            if type == "relay" {
+                // relay 保持声明顺序（逐跳），不做空组兜底：链不成立就整组跳过，别静默退化成直连/普通选择。
+                if let chain = relayChain(tag: tag, hops: declaredMembers.compactMap { name in
+                       if name.uppercased() == "DIRECT" { return SpecialOutbound.direct }
+                       if groupTags.contains(name) { return name }
+                       return nameToTag[name]
+                   }, nodeOutboundsByTag: nodeOutboundsByTag, usedTags: usedTags) {
+                    relays[tag] = chain
+                    relayOrder.append(tag)
+                } else {
+                    skippedGroups.insert(tag)
+                }
+                continue
+            }
             // 空组兜底：有过滤器且筛选为空时跳过该组（避免静默回退直连），
             // 否则兜底为全部节点（无节点时才用 direct）。
             if members.isEmpty {
@@ -352,6 +508,12 @@ enum ProxyTopology {
         while changed && iterations < maxIterations {
             iterations += 1
             changed = false
+            // relay 首跳若是被跳过的组，整条链失效。
+            for (tag, chain) in relays where skippedGroups.contains(chain.head) {
+                relays[tag] = nil
+                skippedGroups.insert(tag)
+                changed = true
+            }
             for i in outs.indices.reversed() {
                 guard let tag = outs[i]["tag"] as? String,
                       var members = outs[i]["outbounds"] as? [String] else { continue }
@@ -378,6 +540,7 @@ enum ProxyTopology {
             // 保留当前状态继续处理，避免完全失败
         }
 
-        return outs
+        let relayOuts = relayOrder.compactMap { relays[$0] }.flatMap(\.outbounds)
+        return (outs, relayOuts)
     }
 }

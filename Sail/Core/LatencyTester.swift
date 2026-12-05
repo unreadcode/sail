@@ -58,13 +58,9 @@ final class LatencyTester {
         // 临时实例测速：组装临时配置，每个节点 tag = n{i} + clash_api（无入站），与主内核无关。
         // （不再走「运行中内核测当前节点」热路径：新模型下出站按节点 tag 命名、无单一 "proxy" 出站。
         //  分组页整组测速另走运行中 clash_api 的 /proxies/{tag}/delay，见 ProxyGroupStore。）
-        var outbounds: [[String: Any]] = []
-        for (i, node) in nodes.enumerated() {
-            guard let data = node.outboundJSON.data(using: .utf8),
-                  var ob = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            ob["tag"] = "n\(i)"
-            outbounds.append(ob)
-        }
+        // 链式节点（detour 指向前置节点）会把前置一并补进临时实例（tag d{k}），测的是整条链。
+        let pool = SubscriptionStore.shared.selectedSubscription?.nodes ?? []
+        var outbounds = ProxyTopology.standaloneOutbounds(nodes, pool: pool)
         outbounds.append(["type": "direct", "tag": "direct"])
         // 每次申请一个空闲端口：固定端口会在连续测速（手动+自动）时与上一实例撞，导致 clash_api 起不来 → 全部误报超时。
         let apiPort = ClashAPI.freePort()

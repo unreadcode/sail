@@ -166,6 +166,11 @@ enum ClashYAMLParser {
             return nil // 暂不支持的协议（mieru / ssr / wireguard 等 sing-box 无对应出站）
         }
 
+        // 链式代理：dialer-proxy（前置节点/组名）→ sing-box detour。此处先存原始名，
+        // 组装配置时（ProxyTopology.resolveDetours）再映射成唯一化后的 tag，目标不存在/成环则丢弃。
+        let dialer = str(p["dialer-proxy"])
+        if !dialer.isEmpty, dialer != name { o["detour"] = dialer }
+
         return ProxyNode.make(name: name, type: o["type"] as? String ?? type, server: server, port: port, outbound: o)
     }
 
