@@ -18,6 +18,9 @@ struct Subscription: Codable, Identifiable, Equatable {
     var updateViaProxy: Bool = false               // 更新时经内核混合端口拉取（默认直连；内核未运行时自动回退直连）
     var localFilePath: String?                     // 本地订阅文件路径；nil = 远程 URL 订阅
     var localFileBookmark: Data?                   // 本地订阅 security-scoped bookmark；非沙盒下可为空
+    /// 前置代理（链式）：本订阅所有节点先经这个节点再连出（节点自带 dialer-proxy/detour 的保持原链，
+    /// 前置挂在链头）。可选自任意订阅；按「订阅 ID + 节点名」引用，订阅刷新后仍能对上。Optional → 旧数据可解码。
+    var dialer: DialerRef?
 
     // 来自 subscription-userinfo 头（字节）
     var upload: Int64 = 0
@@ -29,6 +32,12 @@ struct Subscription: Codable, Identifiable, Equatable {
     var hasTraffic: Bool { total > 0 }
     var usedFraction: Double { total > 0 ? min(1, Double(used) / Double(total)) : 0 }
     var isLocalFile: Bool { localFilePath != nil }
+}
+
+/// 前置代理引用：某订阅里的某个节点（按名称，刷新后 outboundJSON 会变、名称稳定）。
+struct DialerRef: Codable, Equatable, Hashable {
+    var subscriptionID: UUID
+    var nodeName: String
 }
 
 /// 抓取结果：节点 + 机场用量信息 + 远端名称（Content-Disposition 文件名）。
@@ -68,6 +77,25 @@ final class SubscriptionStore {
     }
 
     func isBusy(_ id: UUID) -> Bool { busyIDs.contains(id) }
+
+    // MARK: 前置代理
+
+    /// 解析订阅的前置节点；未设置、或引用的订阅/节点已不存在 → nil（此时不加前置，直接拨号）。
+    func dialerNode(for sub: Subscription?) -> ProxyNode? {
+        guard let ref = sub?.dialer,
+              let src = subscriptions.first(where: { $0.id == ref.subscriptionID }) else { return nil }
+        return src.nodes.first { $0.label == ref.nodeName }
+    }
+
+    /// 设置 / 清除订阅的前置代理；改的是当前订阅则重建运行配置。
+    func setDialer(_ id: UUID, _ ref: DialerRef?) async {
+        guard let i = subscriptions.firstIndex(where: { $0.id == id }), subscriptions[i].dialer != ref else { return }
+        subscriptions[i].dialer = ref
+        save()
+        if KernelRunner.shared.isRunning, selectedSubscription?.id == id {
+            await KernelRunner.shared.restartIfConfigChanged()
+        }
+    }
 
     /// 切换当前订阅：整套出站（节点 + 分组 + 选择 override，均按订阅）随之变化，运行中重建配置生效。
     func selectSubscription(_ id: UUID) async {
@@ -198,7 +226,9 @@ final class SubscriptionStore {
                 clearSubrules(id)
             }
         }
-        if KernelRunner.shared.isRunning, selectedSubscription?.id == id {
+        // 当前订阅、或当前订阅的前置节点所在订阅被刷新（前置节点配置可能变了）→ 重建运行配置。
+        if KernelRunner.shared.isRunning,
+           selectedSubscription?.id == id || selectedSubscription?.dialer?.subscriptionID == id {
             await KernelRunner.shared.restartIfConfigChanged()
         }
     }
@@ -297,7 +327,8 @@ final class SubscriptionStore {
     }
 
     func remove(_ id: UUID) {
-        let wasActive = selectedSubscription?.id == id
+        // 删的是当前订阅、或当前订阅的前置节点所在订阅 → 出站变化。
+        let wasActive = selectedSubscription?.id == id || selectedSubscription?.dialer?.subscriptionID == id
         subscriptions.removeAll { $0.id == id }
         clearSubrules(id)   // 清理导入规则缓存
         if selectedSubscriptionID == id {

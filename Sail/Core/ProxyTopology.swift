@@ -172,12 +172,14 @@ enum ProxyTopology {
     /// - importedGroups: route.json 里的 groups（机场自带，已转换）；空 → 合成默认组
     /// - importedFinal: route.json 的 final（机场 MATCH 去向，= 主选择器组）
     /// - overrides: 各组的手动选择（groupName → memberTag），作 selector 的 default
+    /// - dialer: 用户设的前置节点（可来自其它订阅）；挂到所有「没有自带前置」的节点上
     nonisolated static func build(nodes: [ProxyNode],
                                   importedGroups: [[String: Any]],
                                   importedFinal: String?,
                                   overrides: [String: String],
+                                  dialer: ProxyNode? = nil,
                                   healthCheckURL: String = SettingsStore.defaultLatencyTestURL) -> Result {
-        let (nodeOuts, nameToTag) = nodeOutbounds(nodes)
+        var (nodeOuts, nameToTag) = nodeOutbounds(nodes)
         let nodeTags = nodeOuts.compactMap { $0["tag"] as? String }
         var protoByTag: [String: String] = [:]
         for o in nodeOuts {
@@ -186,6 +188,15 @@ enum ProxyTopology {
         guard !nodeTags.isEmpty else {
             return Result(outbounds: [], master: "direct", groupOutbounds: [], protoByTag: [:], hasNodes: false)
         }
+        // 链式：先把订阅里的前置名映射成 tag，再挂用户前置，最后才建组（relay 复制节点出站时要拿到已映射的 detour）。
+        let importedGroupNames = Set(importedGroups.compactMap { $0["tag"] as? String })
+        mapDetours(&nodeOuts, nameToTag: nameToTag, groupNames: importedGroupNames)
+        var dialerOuts: [[String: Any]] = []
+        var dialerTag: String?
+        if let dialer {
+            (dialerOuts, dialerTag) = applyDialer(dialer, to: &nodeOuts, usedTags: Set(nodeTags).union(importedGroupNames))
+        }
+
         var groupOuts: [[String: Any]]
         var relayOuts: [[String: Any]] = []
         var master: String
@@ -214,40 +225,90 @@ enum ProxyTopology {
         for o in relayOuts {
             if let t = o["tag"] as? String, let p = (o["type"] as? String)?.lowercased() { protoByTag[t] = p }
         }
-        var nodesResolved = nodeOuts
-        resolveDetours(&nodesResolved, nameToTag: nameToTag,
-                       otherTags: Set((groupOuts + relayOuts).compactMap { $0["tag"] as? String }),
-                       others: relayOuts + groupOuts)
-        return Result(outbounds: nodesResolved + relayOuts + groupOuts, master: master,
+        var chainOuts = nodeOuts + dialerOuts + relayOuts
+        sanitizeDetours(&chainOuts, groups: groupOuts)
+        // 订阅自带前置被断开（目标没了 / 成环）的节点，补挂用户前置；再校验一遍（前置在本订阅内时仍可能成环）。
+        if let dialerTag {
+            let nodeTagSet = Set(nodeTags)
+            var patched = false
+            for i in chainOuts.indices {
+                guard let t = chainOuts[i]["tag"] as? String, nodeTagSet.contains(t), t != dialerTag,
+                      chainOuts[i]["detour"] == nil else { continue }
+                chainOuts[i]["detour"] = dialerTag
+                patched = true
+            }
+            if patched { sanitizeDetours(&chainOuts, groups: groupOuts) }
+        }
+        return Result(outbounds: chainOuts + groupOuts, master: master,
                       groupOutbounds: groupOuts, protoByTag: protoByTag, hasNodes: true)
     }
 
     // MARK: 链式代理（detour）
 
+    /// 前置出站的 tag 前缀（前置节点来自其它订阅时，以独立出站加入，免与本订阅节点重名）。
+    nonisolated static let dialerTagPrefix = "前置 · "
+
     /// 把节点出站里的 `detour`（订阅里的前置名：Clash `dialer-proxy` / sing-box `detour`）映射成实际 tag：
-    /// 节点名 → 唯一化后的节点 tag；组 / relay 名原样（组 tag 即组名）。目标不存在、或会成环
-    /// （前置组里又含自己，sing-box 起不来）→ 去掉 detour，退化为直接拨号，不让整份配置崩。
-    nonisolated static func resolveDetours(_ nodeOuts: inout [[String: Any]], nameToTag: [String: String],
-                                           otherTags: Set<String>, others: [[String: Any]]) {
+    /// 节点名 → 唯一化后的节点 tag；组名原样（组 tag 即组名）。找不到 → 去掉，退化为直接拨号。
+    /// （组之后可能被跳过，最终是否存在由 `sanitizeDetours` 兜底。）
+    nonisolated static func mapDetours(_ nodeOuts: inout [[String: Any]], nameToTag: [String: String],
+                                       groupNames: Set<String>) {
         for i in nodeOuts.indices {
             guard let raw = nodeOuts[i]["detour"] as? String else { continue }
-            let target = nameToTag[raw] ?? (otherTags.contains(raw) ? raw : nil)
-            if let target, target != nodeOuts[i]["tag"] as? String {
-                nodeOuts[i]["detour"] = target
-            } else {
-                nodeOuts[i]["detour"] = nil
+            let target = nameToTag[raw] ?? (groupNames.contains(raw) ? raw : nil)
+            nodeOuts[i]["detour"] = (target == nodeOuts[i]["tag"] as? String) ? nil : target
+        }
+    }
+
+    /// 挂用户前置：所有没有自带前置的节点 detour → 前置。前置就在本订阅里（同一节点）→ 直接引用它的 tag，
+    /// 它自己不挂；否则以独立出站加入（去掉它自己的 detour——其前置链属于另一个订阅，这里无从解析）。
+    /// 返回需要额外加入的出站 + 前置 tag。
+    nonisolated static func applyDialer(_ dialer: ProxyNode, to nodeOuts: inout [[String: Any]],
+                                        usedTags: Set<String>) -> (extra: [[String: Any]], tag: String?) {
+        guard let data = dialer.outboundJSON.data(using: .utf8),
+              var dob = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ([], nil) }
+        var extra: [[String: Any]] = []
+        let dialerTag: String
+        if let idx = nodeOuts.firstIndex(where: { sameOutbound($0, dob) }), let t = nodeOuts[idx]["tag"] as? String {
+            dialerTag = t
+        } else {
+            var tag = dialerTagPrefix + dialer.label, n = 2
+            while usedTags.contains(tag) { tag = "\(dialerTagPrefix)\(dialer.label) \(n)"; n += 1 }
+            dob["tag"] = tag
+            dob["detour"] = nil
+            extra.append(dob)
+            dialerTag = tag
+        }
+        for i in nodeOuts.indices where nodeOuts[i]["detour"] == nil && nodeOuts[i]["tag"] as? String != dialerTag {
+            nodeOuts[i]["detour"] = dialerTag
+        }
+        return (extra, dialerTag)
+    }
+
+    /// 同一节点判定：除 tag 外的出站配置完全一致（tag 会被唯一化，不可比）。
+    nonisolated private static func sameOutbound(_ a: [String: Any], _ b: [String: Any]) -> Bool {
+        var a = a, b = b
+        a["tag"] = nil; b["tag"] = nil; a["detour"] = nil; b["detour"] = nil
+        return NSDictionary(dictionary: a).isEqual(to: b)
+    }
+
+    /// 最终校验：detour 指向的出站必须存在；且不得成环（前置组里又含自己——sing-box 会直接
+    /// `FATAL circular outbound dependency` 起不来）。不满足就断开该 detour，退化为直接拨号。
+    nonisolated static func sanitizeDetours(_ outs: inout [[String: Any]], groups: [[String: Any]]) {
+        let allTags = Set((outs + groups).compactMap { $0["tag"] as? String } + [SpecialOutbound.direct])
+        for i in outs.indices {
+            if let d = outs[i]["detour"] as? String, !allTags.contains(d) || d == SpecialOutbound.direct {
+                outs[i]["detour"] = nil
             }
         }
-        // 成环检测：边 = detour + 组成员。逐个检查「从前置出发能否回到自己」，能则断开该 detour。
+        // 边 = detour + 组成员。逐个检查「从前置出发能否回到自己」，能则断开该 detour。
         var edges: [String: [String]] = [:]
-        func addEdges(_ o: [String: Any]) {
-            guard let t = o["tag"] as? String else { return }
+        for o in groups + outs {
+            guard let t = o["tag"] as? String else { continue }
             var e = (o["outbounds"] as? [String]) ?? []
             if let d = o["detour"] as? String { e.append(d) }
             edges[t] = e
         }
-        for o in others { addEdges(o) }
-        for o in nodeOuts { addEdges(o) }
         func reaches(_ from: String, _ target: String) -> Bool {
             var stack = [from], seen = Set<String>()
             while let cur = stack.popLast() {
@@ -257,10 +318,10 @@ enum ProxyTopology {
             }
             return false
         }
-        for i in nodeOuts.indices {
-            guard let tag = nodeOuts[i]["tag"] as? String, let d = nodeOuts[i]["detour"] as? String else { continue }
+        for i in outs.indices {
+            guard let tag = outs[i]["tag"] as? String, let d = outs[i]["detour"] as? String else { continue }
             if reaches(d, tag) {
-                nodeOuts[i]["detour"] = nil
+                outs[i]["detour"] = nil
                 edges[tag] = edges[tag]?.filter { $0 != d }
             }
         }
@@ -303,13 +364,15 @@ enum ProxyTopology {
 
     /// 给独立测速实例用：节点转出站（tag = `n{i}`），并把 detour 指向的前置**节点**一并补进来（tag = `d{k}`，
     /// 递归支持多级前置），使测出的是整条链的延迟。前置是组（测速实例里没有组）或找不到 → 去掉 detour，只测本跳。
-    nonisolated static func standaloneOutbounds(_ nodes: [ProxyNode], pool: [ProxyNode]) -> [[String: Any]] {
+    /// dialer（用户前置，tag `dx`）与运行配置一致：挂到所有没有自带前置的节点（含补进来的前置节点）上。
+    nonisolated static func standaloneOutbounds(_ nodes: [ProxyNode], pool: [ProxyNode],
+                                                dialer: ProxyNode? = nil) -> [[String: Any]] {
         func decode(_ n: ProxyNode) -> [String: Any]? {
             guard let data = n.outboundJSON.data(using: .utf8) else { return nil }
             return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         }
         var byName: [String: ProxyNode] = [:]
-        for n in pool + nodes where byName[n.label] == nil { byName[n.label] = n }
+        for n in pool + nodes where byName.index(forKey: n.label) == nil { byName[n.label] = n }
         var deps: [[String: Any]] = []
         var depTag: [String: String] = [:]   // 前置节点名 → d{k}
         var visiting = Set<String>()
@@ -335,7 +398,14 @@ enum ProxyTopology {
             }
             outs.append(ob)
         }
-        return outs + deps
+        guard let dialer, var dob = decode(dialer) else { return outs + deps }
+        dob["tag"] = "dx"
+        dob["detour"] = nil
+        var all = outs + deps
+        for i in all.indices where all[i]["detour"] == nil && !sameOutbound(all[i], dob) {
+            all[i]["detour"] = "dx"
+        }
+        return all + [dob]
     }
 
     /// 合成默认组（机场没给 proxy-groups 时）：

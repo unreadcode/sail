@@ -140,6 +140,7 @@ final class ProxyGroupStore {
             importedGroups: hasAirportGroups ? imported!.groups : [],
             importedFinal: hasAirportGroups ? imported!.final : nil,
             overrides: overrides,
+            dialer: SubscriptionStore.shared.dialerNode(for: sub),
             healthCheckURL: SettingsStore.shared.latencyTestURL)
         let parsed = Self.parsePersisted(topo.groupOutbounds, protoByTag: topo.protoByTag)
         if parsed != groups { groups = parsed }

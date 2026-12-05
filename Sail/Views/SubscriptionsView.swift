@@ -9,6 +9,7 @@ struct SubscriptionsView: View {
     @State private var showingAdd = false
     @State private var qrSub: Subscription?
     @State private var editSub: Subscription?
+    @State private var dialerSub: Subscription?
 
     private let columns = [GridItem(.adaptive(minimum: 300, maximum: .infinity), spacing: 18)]
 
@@ -28,7 +29,8 @@ struct SubscriptionsView: View {
                                     selected: store.selectedSubscription?.id == sub.id,
                                     index: index,
                                     onEdit: { editSub = sub },
-                                    onQR: { qrSub = sub }
+                                    onQR: { qrSub = sub },
+                                    onDialer: { dialerSub = sub }
                                 )
                             }
                         }
@@ -68,6 +70,11 @@ struct SubscriptionsView: View {
             }
         }
         .sheet(item: $qrSub) { QRCodeSheet(subscription: $0) }
+        .sheet(item: $dialerSub) { sub in
+            DialerSheet(subscription: sub) { ref in
+                Task { await store.setDialer(sub.id, ref) }
+            }
+        }
         .sheet(item: $editSub) { sub in
             EditSubscriptionSheet(subscription: sub) { name, url, ua, timeout, autoUpdate, interval, viaProxy in
                 Task { await store.update(sub.id, name: name, url: url, userAgent: ua, timeoutSec: timeout,
@@ -132,6 +139,7 @@ private struct SubscriptionCard: View {
     var index: Int = 0
     var onEdit: () -> Void
     var onQR: () -> Void
+    var onDialer: () -> Void
 
     @State private var store = SubscriptionStore.shared
     @State private var hovering = false
@@ -196,6 +204,8 @@ private struct SubscriptionCard: View {
             }
             .disabled(!KernelRunner.shared.isRunning)
             Divider()
+            Button { onDialer() } label: { Label("前置代理…", systemImage: "link") }
+                .disabled(sub.nodes.isEmpty)
             Button { onEdit() } label: { Label("编辑信息", systemImage: "pencil") }
                 .disabled(sub.isLocalFile)
             if !sub.isLocalFile {
@@ -270,6 +280,16 @@ private struct SubscriptionCard: View {
                     Label("本地文件", systemImage: "doc")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
+                }
+                if let ref = sub.dialer {
+                    // 引用的节点没了（前置订阅被删 / 刷新后改名）→ 标橙提示：此时实际不走前置。
+                    let missing = store.dialerNode(for: sub) == nil
+                    Label(missing ? "前置节点已失效：\(ref.nodeName)" : "前置：\(ref.nodeName)",
+                          systemImage: missing ? "exclamationmark.triangle" : "link")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(missing ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.tertiary))
+                        .lineLimit(1)
+                        .help(missing ? "找不到该节点，当前不经前置直接连接" : "本订阅所有节点先经该节点再连出")
                 }
             }
             Spacer(minLength: 0)
@@ -643,6 +663,87 @@ private struct EditSubscriptionSheet: View {
             Text(label).font(.caption).foregroundStyle(.secondary)
             content()
         }
+    }
+}
+
+// MARK: - 前置代理弹窗
+
+/// 选前置节点：本订阅所有节点先经它再连出（链式）。可选任意订阅里的节点；节点自带前置链的保持原链。
+private struct DialerSheet: View {
+    let subscription: Subscription
+    var onSave: (DialerRef?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var store = SubscriptionStore.shared
+    @State private var selection: DialerRef?
+    @State private var query = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "link")
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 34, height: 34)
+                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("前置代理").font(.system(size: 16, weight: .semibold, design: .rounded))
+                    Text("「\(subscription.name.isEmpty ? "未命名" : subscription.name)」的节点先经前置节点再连出")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            TextField("搜索节点", text: $query).textFieldStyle(.roundedBorder)
+            List {
+                row(title: "不使用前置", proto: nil, ref: nil)
+                ForEach(store.subscriptions) { src in
+                    let nodes = filtered(src.nodes)
+                    if !nodes.isEmpty {
+                        Section(src.name.isEmpty ? "未命名" : src.name) {
+                            ForEach(nodes, id: \.outboundJSON) { node in
+                                row(title: node.label, proto: node.type,
+                                    ref: DialerRef(subscriptionID: src.id, nodeName: node.label))
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.inset)
+            .frame(height: 320)
+            Text("节点自带前置（订阅里的 dialer-proxy / detour）的保持原链，前置挂在链头。")
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("保存") { onSave(selection); dismiss() }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(22)
+        .frame(width: 460)
+        .onAppear { selection = subscription.dialer }
+    }
+
+    private func filtered(_ nodes: [ProxyNode]) -> [ProxyNode] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        return q.isEmpty ? nodes : nodes.filter { $0.label.localizedCaseInsensitiveContains(q) }
+    }
+
+    private func row(title: String, proto: String?, ref: DialerRef?) -> some View {
+        let on = selection == ref
+        return Button { selection = ref } label: {
+            HStack(spacing: 8) {
+                Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(on ? Color.accentColor : Color.secondary)
+                Text(title).lineLimit(1)
+                Spacer(minLength: 0)
+                if let proto {
+                    Text(proto)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(ProtocolStyle.color(proto))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

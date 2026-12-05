@@ -627,6 +627,7 @@ final class KernelRunner {
             importedGroups: hasAirportGroups ? imported!.groups : [],
             importedFinal: hasAirportGroups ? imported!.final : nil,
             overrides: overrides,
+            dialer: SubscriptionStore.shared.dialerNode(for: subscription),
             healthCheckURL: settings.latencyTestURL)
         var outbounds = topo.outbounds
         outbounds.append(["type": "direct", "tag": "direct"])
