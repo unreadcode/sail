@@ -165,6 +165,18 @@ enum ProxyTopology {
         var protoByTag: [String: String]
         /// 是否有可用节点（hasProxy）。
         var hasNodes: Bool
+        /// 「走订阅」规则用：订阅 ID → 该订阅分组 tag（当前订阅 → 主选择器）。
+        var subscriptionTags: [UUID: String] = [:]
+        /// 其它订阅合成的分组 tag（规则编辑里不应再当「分组去向」选，它们只因被规则引用才存在）。
+        var extraGroupTags: Set<String> = []
+    }
+
+    /// 被「走订阅」规则引用的其它订阅（多订阅分流）：其节点以「订阅名 · 节点名」加入，
+    /// 合成 `订阅名`(selector, 含自动 + 全部节点) + `订阅名 · 自动`(urltest)，规则去向指向 selector。
+    struct ExtraSubscription {
+        var id: UUID
+        var name: String
+        var nodes: [ProxyNode]
     }
 
     /// 构建出站拓扑。
@@ -178,6 +190,8 @@ enum ProxyTopology {
                                   importedFinal: String?,
                                   overrides: [String: String],
                                   dialer: ProxyNode? = nil,
+                                  extras: [ExtraSubscription] = [],
+                                  currentSubscriptionID: UUID? = nil,
                                   healthCheckURL: String = SettingsStore.defaultLatencyTestURL) -> Result {
         var (nodeOuts, nameToTag) = nodeOutbounds(nodes)
         let nodeTags = nodeOuts.compactMap { $0["tag"] as? String }
@@ -225,7 +239,26 @@ enum ProxyTopology {
         for o in relayOuts {
             if let t = o["tag"] as? String, let p = (o["type"] as? String)?.lowercased() { protoByTag[t] = p }
         }
-        var chainOuts = nodeOuts + dialerOuts + relayOuts
+        // 多订阅分流：其它订阅各成一组，追加在本订阅分组之后（分组页一并展示、可切节点）。
+        var usedTags = Set((nodeOuts + dialerOuts + relayOuts + groupOuts).compactMap { $0["tag"] as? String })
+        var subscriptionTags: [UUID: String] = [:]
+        if let currentSubscriptionID { subscriptionTags[currentSubscriptionID] = master }
+        var extraNodeOuts: [[String: Any]] = []
+        var extraGroupTags: Set<String> = []
+        for ex in extras where ex.id != currentSubscriptionID {
+            let built = extraSubscriptionOutbounds(ex, usedTags: &usedTags, overrides: overrides,
+                                                   healthCheckURL: healthCheckURL)
+            guard let tag = built.selectorTag else { continue }
+            subscriptionTags[ex.id] = tag
+            extraNodeOuts += built.nodes
+            groupOuts += built.groups
+            extraGroupTags.formUnion(built.groups.compactMap { $0["tag"] as? String })
+            for o in built.nodes {
+                if let t = o["tag"] as? String, let p = (o["type"] as? String)?.lowercased() { protoByTag[t] = p }
+            }
+        }
+
+        var chainOuts = nodeOuts + dialerOuts + relayOuts + extraNodeOuts
         sanitizeDetours(&chainOuts, groups: groupOuts)
         // 订阅自带前置被断开（目标没了 / 成环）的节点，补挂用户前置；再校验一遍（前置在本订阅内时仍可能成环）。
         if let dialerTag {
@@ -240,7 +273,49 @@ enum ProxyTopology {
             if patched { sanitizeDetours(&chainOuts, groups: groupOuts) }
         }
         return Result(outbounds: chainOuts + groupOuts, master: master,
-                      groupOutbounds: groupOuts, protoByTag: protoByTag, hasNodes: true)
+                      groupOutbounds: groupOuts, protoByTag: protoByTag, hasNodes: true,
+                      subscriptionTags: subscriptionTags, extraGroupTags: extraGroupTags)
+    }
+
+    /// 其它订阅 → 节点出站（tag 加订阅名前缀，免与本订阅重名）+ selector/urltest 两组。无节点 → selectorTag nil。
+    /// 节点自带 dialer-proxy 只在该订阅内按节点名映射（不导入它的分组，指向组的前置丢弃）。
+    nonisolated static func extraSubscriptionOutbounds(_ ex: ExtraSubscription, usedTags: inout Set<String>,
+                                                       overrides: [String: String],
+                                                       healthCheckURL: String)
+        -> (nodes: [[String: Any]], groups: [[String: Any]], selectorTag: String?) {
+        var (outs, nameToTag) = nodeOutbounds(ex.nodes)
+        guard !outs.isEmpty else { return ([], [], nil) }
+        func unique(_ base: String) -> String {
+            var t = base, n = 2
+            while usedTags.contains(t) { t = "\(base) \(n)"; n += 1 }
+            usedTags.insert(t)
+            return t
+        }
+        let base = ex.name.trimmingCharacters(in: .whitespaces).isEmpty ? "订阅" : ex.name
+        let selTag = unique(base)
+        let autoGroupTag = unique("\(base) · 自动")
+        mapDetours(&outs, nameToTag: nameToTag, groupNames: [])
+        var rename: [String: String] = [:]
+        for i in outs.indices {
+            guard let old = outs[i]["tag"] as? String else { continue }
+            let new = unique("\(base) · \(old)")
+            rename[old] = new
+            outs[i]["tag"] = new
+        }
+        for i in outs.indices {
+            if let d = outs[i]["detour"] as? String { outs[i]["detour"] = rename[d] }
+        }
+        let members = outs.compactMap { $0["tag"] as? String }
+        let auto: [String: Any] = [
+            "type": "urltest", "tag": autoGroupTag, "outbounds": members,
+            "url": healthCheckURL, "interval": "300s", "idle_timeout": "2100s",
+        ]
+        let selMembers = [autoGroupTag] + members
+        let sel: [String: Any] = [
+            "type": "selector", "tag": selTag, "outbounds": selMembers,
+            "default": overrides[selTag].flatMap { selMembers.contains($0) ? $0 : nil } ?? autoGroupTag,
+        ]
+        return (outs, [sel, auto], selTag)
     }
 
     // MARK: 链式代理（detour）

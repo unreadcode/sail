@@ -628,6 +628,8 @@ final class KernelRunner {
             importedFinal: hasAirportGroups ? imported!.final : nil,
             overrides: overrides,
             dialer: SubscriptionStore.shared.dialerNode(for: subscription),
+            extras: SubscriptionStore.shared.ruleTargetSubscriptions(excluding: subscription?.id),
+            currentSubscriptionID: subscription?.id,
             healthCheckURL: settings.latencyTestURL)
         var outbounds = topo.outbounds
         outbounds.append(["type": "direct", "tag": "direct"])
@@ -805,7 +807,8 @@ final class KernelRunner {
         // 注入用户自定义规则：放在 sniff/hijack-dns 之后、内置分流之前，优先级最高。
         // 「走代理」去向 = 主选择器 tag（proxyTag），无节点时传 nil 跳过。
         let ruleProxyTag = hasProxy ? proxyTag : nil
-        let userRules = RuleStore.shared.singBoxRules(proxyTag: ruleProxyTag, validOutboundTags: validOutboundTags)
+        let userRules = RuleStore.shared.singBoxRules(proxyTag: ruleProxyTag, validOutboundTags: validOutboundTags,
+                                                      subscriptionTags: topo.subscriptionTags)
         if !userRules.isEmpty {
             var rules = (route["rules"] as? [[String: Any]]) ?? []
             let prefix = rules.prefix {

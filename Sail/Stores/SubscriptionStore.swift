@@ -87,6 +87,20 @@ final class SubscriptionStore {
         return src.nodes.first { $0.label == ref.nodeName }
     }
 
+    /// 「走订阅」规则引用的其它订阅（不含当前订阅），供组装配置时一并加载。
+    func ruleTargetSubscriptions(excluding current: UUID?) -> [ProxyTopology.ExtraSubscription] {
+        let ids = RuleStore.shared.referencedSubscriptionIDs
+        return subscriptions
+            .filter { ids.contains($0.id) && $0.id != current && !$0.nodes.isEmpty }
+            .map { ProxyTopology.ExtraSubscription(id: $0.id, name: $0.name, nodes: $0.nodes) }
+    }
+
+    /// 该订阅是否影响当前运行配置：当前订阅、当前订阅的前置节点所在订阅、或被「走订阅」规则引用。
+    private func affectsRunningConfig(_ id: UUID) -> Bool {
+        selectedSubscription?.id == id || selectedSubscription?.dialer?.subscriptionID == id
+            || RuleStore.shared.referencedSubscriptionIDs.contains(id)
+    }
+
     /// 设置 / 清除订阅的前置代理；改的是当前订阅则重建运行配置。
     func setDialer(_ id: UUID, _ ref: DialerRef?) async {
         guard let i = subscriptions.firstIndex(where: { $0.id == id }), subscriptions[i].dialer != ref else { return }
@@ -226,9 +240,8 @@ final class SubscriptionStore {
                 clearSubrules(id)
             }
         }
-        // 当前订阅、或当前订阅的前置节点所在订阅被刷新（前置节点配置可能变了）→ 重建运行配置。
-        if KernelRunner.shared.isRunning,
-           selectedSubscription?.id == id || selectedSubscription?.dialer?.subscriptionID == id {
+        // 当前订阅 / 前置节点所在订阅 / 被「走订阅」规则引用的订阅刷新 → 重建运行配置。
+        if KernelRunner.shared.isRunning, affectsRunningConfig(id) {
             await KernelRunner.shared.restartIfConfigChanged()
         }
     }
@@ -327,8 +340,8 @@ final class SubscriptionStore {
     }
 
     func remove(_ id: UUID) {
-        // 删的是当前订阅、或当前订阅的前置节点所在订阅 → 出站变化。
-        let wasActive = selectedSubscription?.id == id || selectedSubscription?.dialer?.subscriptionID == id
+        // 删的是当前订阅 / 前置节点所在订阅 / 被规则引用的订阅 → 出站变化。
+        let wasActive = affectsRunningConfig(id)
         subscriptions.removeAll { $0.id == id }
         clearSubrules(id)   // 清理导入规则缓存
         if selectedSubscriptionID == id {

@@ -665,6 +665,13 @@ private struct NativeRuleRow: View {
     @State private var hovering = false
     @State private var hoveringHandle = false
 
+    /// 「走订阅」显示订阅名（已删除则标明，该规则此时不生效）；其余沿用 targetLabel。
+    private var displayTarget: String {
+        guard let sid = rule.subscriptionID else { return rule.targetLabel }
+        guard let sub = SubscriptionStore.shared.subscriptions.first(where: { $0.id == sid }) else { return "订阅已删除" }
+        return "订阅：\(sub.name.isEmpty ? "未命名" : sub.name)"
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "line.3.horizontal")
@@ -700,7 +707,7 @@ private struct NativeRuleRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            Text(rule.targetLabel)
+            Text(displayTarget)
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(ruleTargetColor(rule.targetColorKey).opacity(0.15), in: Capsule())
@@ -797,12 +804,16 @@ private struct RuleEditSheet: View {
     private let rejectDestination = "__builtin_reject__"
     private let proxyDestination = "__builtin_proxy__"
 
+    @State private var subscriptions = SubscriptionStore.shared
+    private let subscriptionPrefix = "__sub__"
+
     private var groupNames: [String] {
-        proxyGroups.groups.map(\.name)
+        proxyGroups.groups.map(\.name).filter { !proxyGroups.subscriptionGroupNames.contains($0) }
     }
 
     private var destinationSelection: Binding<String> {
         Binding {
+            if let sid = rule.subscriptionID { return subscriptionPrefix + sid.uuidString }
             if let outbound = rule.outbound?.trimmingCharacters(in: .whitespaces), !outbound.isEmpty {
                 return groupKey(outbound)
             }
@@ -815,6 +826,13 @@ private struct RuleEditSheet: View {
                 return proxyDestination
             }
         } set: { value in
+            if value.hasPrefix(subscriptionPrefix) {
+                rule.subscriptionID = UUID(uuidString: String(value.dropFirst(subscriptionPrefix.count)))
+                rule.action = .proxy
+                rule.outbound = nil
+                return
+            }
+            rule.subscriptionID = nil
             switch value {
             case directDestination:
                 rule.action = .direct
@@ -894,12 +912,26 @@ private struct RuleEditSheet: View {
                             Text(group).tag(groupKey(group))
                         }
                     }
+                    if !subscriptions.subscriptions.isEmpty {
+                        Divider()
+                        ForEach(subscriptions.subscriptions) { sub in
+                            Text("走订阅：\(sub.name.isEmpty ? "未命名" : sub.name)")
+                                .tag(subscriptionPrefix + sub.id.uuidString)
+                        }
+                    }
+                    // 引用的订阅已被删除：保留一个占位选项，避免 Picker 选中值无对应项。
+                    if let sid = rule.subscriptionID, !subscriptions.subscriptions.contains(where: { $0.id == sid }) {
+                        Text("走订阅：已删除").tag(subscriptionPrefix + sid.uuidString)
+                    }
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .frame(maxWidth: 260, alignment: .leading)
                 if rule.match.isInline {
                     Text("若 JSON 已自带 outbound / action，此处选择将被忽略。").font(.system(size: 10)).foregroundStyle(.tertiary)
+                } else if rule.subscriptionID != nil {
+                    Text("命中的流量走该订阅；可在「分组」页为它选节点（默认按延迟自动选）。选当前订阅等同走代理。")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
                 } else if groupNames.isEmpty {
                     Text("当前订阅没有可用代理分组；选择代理时规则会在无代理出站时被跳过。").font(.system(size: 10)).foregroundStyle(.tertiary)
                 }
@@ -922,6 +954,7 @@ private struct RuleEditSheet: View {
             DispatchQueue.main.async { focused = false }
             Task {
                 if KernelRunner.shared.isRunning {
+                    proxyGroups.refreshSubscriptionGroupNames()
                     await proxyGroups.refresh()
                 } else {
                     proxyGroups.loadPersisted()

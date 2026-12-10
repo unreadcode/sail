@@ -101,6 +101,9 @@ struct RoutingRule: Codable, Identifiable, Equatable {
     var action: RuleAction = .proxy
     var outbound: String? = nil
     var enabled: Bool = true
+    /// 去向 = 指定订阅（多订阅分流）：命中后走该订阅（组装配置时把它加载成一个分组，见 ProxyTopology extras）。
+    /// 优先于 outbound / action。Optional → 旧数据可解码。
+    var subscriptionID: UUID? = nil
 
     nonisolated var targetLabel: String {
         let target = outbound?.trimmingCharacters(in: .whitespaces)
@@ -176,7 +179,9 @@ final class RuleStore {
 
     /// 转成 sing-box route 规则（按列表顺序）。代理类规则仅在有代理出站时才加入，去向 = 主选择器 tag。
     /// proxyTag 为 nil 表示无可用代理出站（跳过所有「走代理」规则）。
-    func singBoxRules(proxyTag: String?, validOutboundTags: Set<String> = []) -> [[String: Any]] {
+    /// subscriptionTags：「走订阅」规则引用的订阅 ID → 该订阅分组 tag（当前订阅映射到主选择器）；查不到则跳过该规则。
+    func singBoxRules(proxyTag: String?, validOutboundTags: Set<String> = [],
+                      subscriptionTags: [UUID: String] = [:]) -> [[String: Any]] {
         var out: [[String: Any]] = []
         for r in rules where r.enabled {
             let v = r.value.trimmingCharacters(in: .whitespaces)
@@ -219,7 +224,11 @@ final class RuleStore {
                 dict = [r.match.singBoxKey: [v]]
             }
             if applyAction {
-                if let target = r.outbound?.trimmingCharacters(in: .whitespaces), !target.isEmpty {
+                if let sid = r.subscriptionID {
+                    // 订阅已删除 / 无节点 → 该规则失效（跳过），不让配置指向不存在的出站。
+                    guard let tag = subscriptionTags[sid] else { continue }
+                    dict["outbound"] = tag
+                } else if let target = r.outbound?.trimmingCharacters(in: .whitespaces), !target.isEmpty {
                     guard validOutboundTags.contains(target) else { continue }
                     dict["outbound"] = target
                 } else {
@@ -237,6 +246,11 @@ final class RuleStore {
             out.append(dict)
         }
         return out
+    }
+
+    /// 启用的「走订阅」规则引用到的订阅 ID（组装配置时需额外加载这些订阅的节点）。
+    var referencedSubscriptionIDs: Set<UUID> {
+        Set(rules.filter { $0.enabled }.compactMap(\.subscriptionID))
     }
 
     /// geo 分类码合法字符：小写字母 / 数字 / 连字符（如 cn、google、category-ads-all）。

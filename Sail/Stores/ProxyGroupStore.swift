@@ -27,6 +27,8 @@ final class ProxyGroupStore {
     }
 
     private(set) var groups: [Group] = []
+    /// 「走订阅」规则加载进来的其它订阅分组（规则编辑的分组去向里排除它们）。
+    private(set) var subscriptionGroupNames: Set<String> = []
     private(set) var loaded = false
     private(set) var live = false                 // true=来自运行中内核的实时数据；false=离线读订阅持久化结构
     private(set) var testing: Set<String> = []   // 正在测速的组名
@@ -127,11 +129,26 @@ final class ProxyGroupStore {
     /// 离线加载：从「选中订阅」的节点 + 自带 proxy-groups（或合成的 Proxy/Auto）构建分组结构。
     /// 用 ProxyTopology（与 makeConfig 同一套），保证成员名、主选择器与运行态一致。
     func loadPersisted() {
-        guard let sub = SubscriptionStore.shared.selectedSubscription, !sub.nodes.isEmpty else {
+        guard let topo = persistedTopology() else {
             if !groups.isEmpty { groups = [] }
             live = false; loaded = true
             return
         }
+        let parsed = Self.parsePersisted(topo.groupOutbounds, protoByTag: topo.protoByTag)
+        if parsed != groups { groups = parsed }
+        if topo.extraGroupTags != subscriptionGroupNames { subscriptionGroupNames = topo.extraGroupTags }
+        live = false; loaded = true
+    }
+
+    /// 重算「走订阅」加载进来的分组名（内核运行时分组来自 clash_api，不经 loadPersisted，规则编辑打开时调用）。
+    func refreshSubscriptionGroupNames() {
+        let tags = persistedTopology()?.extraGroupTags ?? []
+        if tags != subscriptionGroupNames { subscriptionGroupNames = tags }
+    }
+
+    /// 按持久化数据离线构建拓扑（与 makeConfig 同参）；无当前订阅或无节点 → nil。
+    private func persistedTopology() -> ProxyTopology.Result? {
+        guard let sub = SubscriptionStore.shared.selectedSubscription, !sub.nodes.isEmpty else { return nil }
         let imported = SettingsStore.shared.importSubscriptionRules
             ? ClashRuleImport.importedRoute(dir: SubscriptionStore.subrulesDir(sub.id)) : nil
         let hasAirportGroups = !(imported?.groups.isEmpty ?? true)
@@ -141,10 +158,10 @@ final class ProxyGroupStore {
             importedFinal: hasAirportGroups ? imported!.final : nil,
             overrides: overrides,
             dialer: SubscriptionStore.shared.dialerNode(for: sub),
+            extras: SubscriptionStore.shared.ruleTargetSubscriptions(excluding: sub.id),
+            currentSubscriptionID: sub.id,
             healthCheckURL: SettingsStore.shared.latencyTestURL)
-        let parsed = Self.parsePersisted(topo.groupOutbounds, protoByTag: topo.protoByTag)
-        if parsed != groups { groups = parsed }
-        live = false; loaded = true
+        return topo
     }
 
     /// 把 groupOutbounds 产出的 selector/url-test 出站字典解析成 Group（离线：无延迟，now 取 default/首个）。
