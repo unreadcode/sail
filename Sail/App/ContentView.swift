@@ -8,27 +8,27 @@ enum NavItem: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .overview: "概览"
-        case .subscriptions: "订阅"
-        case .groups: "分组"
-        case .rules: "规则"
-        case .connections: "连接"
-        case .traffic: "流量"
-        case .logs: "日志"
-        case .settings: "设置"
+        case .overview: String(localized: "概览")
+        case .subscriptions: String(localized: "订阅")
+        case .groups: String(localized: "分组")
+        case .rules: String(localized: "规则")
+        case .connections: String(localized: "连接")
+        case .traffic: String(localized: "流量")
+        case .logs: String(localized: "日志")
+        case .settings: String(localized: "设置")
         }
     }
 
     var subtitle: String {
         switch self {
-        case .overview: "连接状态与实时流量"
-        case .subscriptions: "管理订阅链接与节点"
-        case .groups: "代理分组切换与测速"
-        case .rules: "自定义分流规则"
-        case .connections: "实时连接与流量"
-        case .traffic: "按域名 / 应用 / 协议统计用量"
-        case .logs: "内核运行日志"
-        case .settings: "应用常规偏好与内核管理"
+        case .overview: String(localized: "连接状态与实时流量")
+        case .subscriptions: String(localized: "管理订阅链接与节点")
+        case .groups: String(localized: "代理分组切换与测速")
+        case .rules: String(localized: "自定义分流规则")
+        case .connections: String(localized: "实时连接与流量")
+        case .traffic: String(localized: "按域名 / 应用 / 协议统计用量")
+        case .logs: String(localized: "内核运行日志")
+        case .settings: String(localized: "应用常规偏好与内核管理")
         }
     }
 
@@ -61,7 +61,7 @@ struct ContentView: View {
                         if updater.updateAvailable {
                             Button { updater.showUpdateWindow() } label: { brandLogo }
                             .buttonStyle(.plain)
-                            .help(updater.latest.map { "有新版本 v\($0.version)，点击查看" } ?? "有新版本可用，点击查看")
+                            .help(updater.latest.map { String(localized: "有新版本 v\($0.version)，点击查看") } ?? String(localized: "有新版本可用，点击查看"))
                         } else {
                             brandLogo
                         }

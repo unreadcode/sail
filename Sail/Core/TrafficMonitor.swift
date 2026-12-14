@@ -124,7 +124,7 @@ final class TrafficMonitor {
             let proc = Self.procName(m)
             let network = (m["network"] as? String) ?? ""
             let chain = ((c["chains"] as? [String]) ?? []).reversed().joined(separator: " → ")
-            let procKey = proc.isEmpty ? "未知进程" : proc
+            let procKey = proc.isEmpty ? String(localized: "未知进程") : proc
             Self.add(&byDomain, Self.hostOnly(host), du, dd)
             Self.add(&byProcess, procKey, du, dd)
             let ppath = Self.procPath(m)   // 记录路径供「应用」维度取图标

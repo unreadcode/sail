@@ -96,7 +96,7 @@ struct GroupsView: View {
     private func detailHeader(_ group: ProxyGroupStore.Group) -> some View {
         let isAuto = group.kind == .urltest                      // url-test = 按延迟自动（只读）
         let testing = store.testing.contains(group.name)
-        let badge = isAuto ? "自动" : "手动"
+        let badge = isAuto ? String(localized: "自动") : String(localized: "手动")
         let accent = isAuto ? Color.mint : Color.accentColor
         let nodeCount = resolvedNodeCount(for: group)
         return HStack(spacing: 10) {
@@ -155,7 +155,7 @@ struct GroupsView: View {
                     in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
-    private func placeholder(_ title: String, _ desc: String, system: String) -> some View {
+    private func placeholder(_ title: LocalizedStringKey, _ desc: LocalizedStringKey, system: String) -> some View {
         VStack(spacing: 12) {
             Image(systemName: system)
                 .font(.system(size: 30))
@@ -270,7 +270,8 @@ private struct MemberChip: View {
         .scaleEffect(hover && selectable ? 1.02 : 1)
         .animation(.snappy(duration: 0.16), value: hover)
         .animation(.snappy(duration: 0.2), value: selected)
-        .help(selectable ? "点击切换到此成员" : member.name)
+        .help(selectable ? String(localized: "点击切换到此成员") : member.name)
+
     }
 }
 

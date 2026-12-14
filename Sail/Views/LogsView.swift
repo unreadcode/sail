@@ -17,14 +17,14 @@ struct LogsView: View {
         var id: Int { rawValue }
         var label: String {
             switch self {
-            case .all: "全部"
-            case .trace: "跟踪"
-            case .debug: "调试"
-            case .info: "信息"
-            case .warn: "警告"
-            case .error: "错误"
-            case .fatal: "致命"
-            case .panic: "崩溃"
+            case .all: String(localized: "全部")
+            case .trace: String(localized: "跟踪")
+            case .debug: String(localized: "调试")
+            case .info: String(localized: "信息")
+            case .warn: String(localized: "警告")
+            case .error: String(localized: "错误")
+            case .fatal: String(localized: "致命")
+            case .panic: String(localized: "崩溃")
             }
         }
         /// 级别编码：trace=1、debug=2、info=3、warn=4、error=5、fatal=6、panic=7。
@@ -70,8 +70,12 @@ struct LogsView: View {
     }
 
     private static func appSeverity(of clean: String) -> Int? {
-        if clean.hasPrefix("[启动]") || clean.hasPrefix("[TUN]") || clean.hasPrefix("[监测]") {
-            if clean.contains("失败") || clean.contains("错误") || clean.contains("异常") {
+        // 应用自身日志按当前语言本地化（中文：[启动]/[监测]；英文：[Start]/[Monitor]），两套前缀/关键词都认。
+        if clean.hasPrefix("[启动]") || clean.hasPrefix("[TUN]") || clean.hasPrefix("[监测]")
+            || clean.hasPrefix("[Start]") || clean.hasPrefix("[Monitor]") {
+            if clean.contains("失败") || clean.contains("错误") || clean.contains("异常")
+                || clean.localizedCaseInsensitiveContains("fail") || clean.localizedCaseInsensitiveContains("error")
+                || clean.localizedCaseInsensitiveContains("unexpected") {
                 return LogLevel.error.severity
             }
             if clean.contains("⚠️") || clean.contains("警告") {
@@ -79,7 +83,8 @@ struct LogsView: View {
             }
             return LogLevel.info.severity
         }
-        if clean == "配置无变化，跳过重启" { return LogLevel.info.severity }
+        if clean == String(localized: "配置无变化，跳过重启") { return LogLevel.info.severity }
+
         return nil
     }
 
@@ -115,12 +120,12 @@ struct LogsView: View {
     private var filterDescription: String {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if query.isEmpty {
-            return "没有「\(minLevel.label)」级别的日志"
+            return String(localized: "没有「\(minLevel.label)」级别的日志")
         }
         if minLevel == .all {
-            return "没有包含「\(query)」的日志"
+            return String(localized: "没有包含「\(query)」的日志")
         }
-        return "没有「\(minLevel.label)」级别且包含「\(query)」的日志"
+        return String(localized: "没有「\(minLevel.label)」级别且包含「\(query)」的日志")
     }
 
     var body: some View {
@@ -337,7 +342,7 @@ struct LogsView: View {
 
     private func exportAll() {
         let panel = NSSavePanel()
-        panel.title = "导出日志"
+        panel.title = String(localized: "导出日志")
         panel.nameFieldStringValue = "sail-log-\(Self.exportTimestamp()).log"
         panel.allowedContentTypes = [.plainText]
         panel.canCreateDirectories = true
@@ -347,7 +352,7 @@ struct LogsView: View {
             try plainLogText().write(to: url, atomically: true, encoding: .utf8)
         } catch {
             let alert = NSAlert()
-            alert.messageText = "导出日志失败"
+            alert.messageText = String(localized: "导出日志失败")
             alert.informativeText = error.localizedDescription
             alert.alertStyle = .warning
             alert.runModal()

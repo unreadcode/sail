@@ -10,17 +10,17 @@ enum RuleMatch: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
     nonisolated var label: String {
         switch self {
-        case .domainSuffix: "域名后缀"
-        case .domainKeyword: "域名关键词"
-        case .domain: "完整域名"
-        case .ipCIDR: "IP 段"
-        case .geosite: "GeoSite 分类"
-        case .geoip: "GeoIP 分类"
-        case .processName: "进程名"
-        case .port: "端口"
-        case .proto: "协议"
-        case .ruleSetURL: "规则集 URL"
-        case .inline: "INLINE 复合"
+        case .domainSuffix: String(localized: "域名后缀")
+        case .domainKeyword: String(localized: "域名关键词")
+        case .domain: String(localized: "完整域名")
+        case .ipCIDR: String(localized: "IP 段")
+        case .geosite: String(localized: "GeoSite 分类")
+        case .geoip: String(localized: "GeoIP 分类")
+        case .processName: String(localized: "进程名")
+        case .port: String(localized: "端口")
+        case .proto: String(localized: "协议")
+        case .ruleSetURL: String(localized: "规则集 URL")
+        case .inline: String(localized: "INLINE 复合")
         }
     }
     nonisolated var singBoxKey: String {
@@ -58,7 +58,7 @@ enum RuleMatch: String, Codable, CaseIterable, Identifiable {
         case .ipCIDR: "192.168.0.0/16"
         case .geosite: "netflix / telegram / google"
         case .geoip: "cn / us / jp"
-        case .processName: "Telegram / qBittorrent（可逗号分隔多个）"
+        case .processName: String(localized: "Telegram / qBittorrent（可逗号分隔多个）")
         case .port: "443 / 80,443 / 6881-6889"
         case .proto: "tls / http / quic / bittorrent / dns"
         case .ruleSetURL: "https://example.com/rules/ads.srs"
@@ -68,11 +68,11 @@ enum RuleMatch: String, Codable, CaseIterable, Identifiable {
     /// 多个值的输入说明（逗号分隔）。
     var hint: String? {
         switch self {
-        case .processName: "应用进程名（含 .app 后缀或可执行名），多个用逗号分隔。"
-        case .port: "目标端口；单个、逗号分隔多个，或 起-止 区间（如 6881-6889）。"
-        case .proto: "嗅探出的应用层协议，多个用逗号分隔。"
-        case .ruleSetURL: "远程 rule-set 下载地址（.srs 二进制 / .json 源格式），自动下载并参与分流。下载经当前代理。"
-        case .inline: #"直接写一段 sing-box route 规则 JSON（匹配条件）。支持多条件并列与 logical 复合，如 {"type":"logical","mode":"and","rules":[…]}。去向用下方选择，或在 JSON 里自带 outbound/action。"#
+        case .processName: String(localized: "应用进程名（含 .app 后缀或可执行名），多个用逗号分隔。")
+        case .port: String(localized: "目标端口；单个、逗号分隔多个，或 起-止 区间（如 6881-6889）。")
+        case .proto: String(localized: "嗅探出的应用层协议，多个用逗号分隔。")
+        case .ruleSetURL: String(localized: "远程 rule-set 下载地址（.srs 二进制 / .json 源格式），自动下载并参与分流。下载经当前代理。")
+        case .inline: String(localized: #"直接写一段 sing-box route 规则 JSON（匹配条件）。支持多条件并列与 logical 复合，如 {"type":"logical","mode":"and","rules":[…]}。去向用下方选择，或在 JSON 里自带 outbound/action。"#)
         default: nil
         }
     }
@@ -87,9 +87,9 @@ enum RuleAction: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
     nonisolated var label: String {
         switch self {
-        case .proxy: "代理"
-        case .direct: "直连"
-        case .reject: "拦截"
+        case .proxy: String(localized: "代理")
+        case .direct: String(localized: "直连")
+        case .reject: String(localized: "拦截")
         }
     }
 }

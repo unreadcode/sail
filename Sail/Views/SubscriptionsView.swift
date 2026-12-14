@@ -93,7 +93,7 @@ struct SubscriptionsView: View {
 
     private func importLocalFile() {
         let panel = NSOpenPanel()
-        panel.title = "选择本地订阅文件"
+        panel.title = String(localized: "选择本地订阅文件")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -223,7 +223,7 @@ private struct SubscriptionCard: View {
                 Label("删除", systemImage: "trash")
             }
         }
-        .confirmationDialog("删除订阅「\(sub.name.isEmpty ? "未命名" : sub.name)」？",
+        .confirmationDialog("删除订阅「\(sub.name.isEmpty ? String(localized: "未命名") : sub.name)」？",
                             isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("删除", role: .destructive) { store.remove(sub.id) }
             Button("取消", role: .cancel) {}
@@ -244,7 +244,7 @@ private struct SubscriptionCard: View {
         do {
             let data = try KernelRunner.shared.exportConfigData(for: sub)
             let panel = NSSavePanel()
-            panel.title = "导出转换后配置"
+            panel.title = String(localized: "导出转换后配置")
             panel.nameFieldStringValue = "\(safeFileName(sub.name.isEmpty ? "Sail" : sub.name))-sing-box.json"
             panel.allowedContentTypes = [.json]
             panel.canCreateDirectories = true
@@ -270,7 +270,7 @@ private struct SubscriptionCard: View {
                     .foregroundStyle(selected ? .white : .secondary)
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(sub.name.isEmpty ? "获取中…" : sub.name)
+                Text(sub.name.isEmpty ? String(localized: "获取中…") : sub.name)
                     .font(.system(size: 14.5, weight: .semibold))
                     .lineLimit(1)
                 Text(sub.lastError == nil ? "\(sub.nodes.count) 个节点" : "更新失败")
@@ -357,7 +357,7 @@ private struct SubscriptionCard: View {
     private func expiryLabel(_ date: Date) -> some View {
         let days = Calendar.current.dateComponents([.day], from: Date(), to: date).day ?? 0
         let color: Color = days < 0 ? .red : (days <= 7 ? .orange : .secondary)
-        let text = days < 0 ? "已过期" : "到期 \(Self.dateFmt.string(from: date))"
+        let text = days < 0 ? String(localized: "已过期") : String(localized: "到期 \(Self.dateFmt.string(from: date))")
         return Label(text, systemImage: days < 0 ? "exclamationmark.triangle" : "calendar")
             .foregroundStyle(color)
     }
@@ -548,7 +548,8 @@ private struct AddSubscriptionSheet: View {
     }
 
     @ViewBuilder
-    private func field<T: View>(_ label: String, @ViewBuilder content: () -> T) -> some View {
+    private func field<T: View>(_ label: LocalizedStringKey, @ViewBuilder content: () -> T) -> some View {
+
         VStack(alignment: .leading, spacing: 6) {
             Text(label).font(.caption).foregroundStyle(.secondary)
             content()
@@ -658,7 +659,8 @@ private struct EditSubscriptionSheet: View {
     }
 
     @ViewBuilder
-    private func field<T: View>(_ label: String, @ViewBuilder content: () -> T) -> some View {
+    private func field<T: View>(_ label: LocalizedStringKey, @ViewBuilder content: () -> T) -> some View {
+
         VStack(alignment: .leading, spacing: 6) {
             Text(label).font(.caption).foregroundStyle(.secondary)
             content()
@@ -687,17 +689,17 @@ private struct DialerSheet: View {
                     .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text("前置代理").font(.system(size: 16, weight: .semibold, design: .rounded))
-                    Text("「\(subscription.name.isEmpty ? "未命名" : subscription.name)」的节点先经前置节点再连出")
+                    Text("「\(subscription.name.isEmpty ? String(localized: "未命名") : subscription.name)」的节点先经前置节点再连出")
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             TextField("搜索节点", text: $query).textFieldStyle(.roundedBorder)
             List {
-                row(title: "不使用前置", proto: nil, ref: nil)
+                row(title: String(localized: "不使用前置"), proto: nil, ref: nil)
                 ForEach(store.subscriptions) { src in
                     let nodes = filtered(src.nodes)
                     if !nodes.isEmpty {
-                        Section(src.name.isEmpty ? "未命名" : src.name) {
+                        Section(src.name.isEmpty ? String(localized: "未命名") : src.name) {
                             ForEach(nodes, id: \.outboundJSON) { node in
                                 row(title: node.label, proto: node.type,
                                     ref: DialerRef(subscriptionID: src.id, nodeName: node.label))

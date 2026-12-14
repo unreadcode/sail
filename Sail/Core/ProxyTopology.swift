@@ -291,9 +291,9 @@ enum ProxyTopology {
             usedTags.insert(t)
             return t
         }
-        let base = ex.name.trimmingCharacters(in: .whitespaces).isEmpty ? "订阅" : ex.name
+        let base = ex.name.trimmingCharacters(in: .whitespaces).isEmpty ? String(localized: "订阅") : ex.name
         let selTag = unique(base)
-        let autoGroupTag = unique("\(base) · 自动")
+        let autoGroupTag = unique(String(localized: "\(base) · 自动"))
         mapDetours(&outs, nameToTag: nameToTag, groupNames: [])
         var rename: [String: String] = [:]
         for i in outs.indices {
@@ -321,7 +321,7 @@ enum ProxyTopology {
     // MARK: 链式代理（detour）
 
     /// 前置出站的 tag 前缀（前置节点来自其它订阅时，以独立出站加入，免与本订阅节点重名）。
-    nonisolated static let dialerTagPrefix = "前置 · "
+    nonisolated static let dialerTagPrefix = String(localized: "前置 · ")
 
     /// 把节点出站里的 `detour`（订阅里的前置名：Clash `dialer-proxy` / sing-box `detour`）映射成实际 tag：
     /// 节点名 → 唯一化后的节点 tag；组名原样（组 tag 即组名）。找不到 → 去掉，退化为直接拨号。

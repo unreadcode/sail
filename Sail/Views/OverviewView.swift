@@ -130,7 +130,8 @@ struct OverviewView: View {
                 set: { v in Task { await settings.setTunEnabled(v) } })
     }
 
-    private func toggleRow(icon: String, title: String, subtitle: String,
+    private func toggleRow(icon: String, title: LocalizedStringKey, subtitle: LocalizedStringKey,
+
                            isOn: Binding<Bool>, gear: (() -> Void)? = nil) -> some View {
         HStack(spacing: 11) {
             Image(systemName: icon)
@@ -170,7 +171,7 @@ struct OverviewView: View {
                 }
                 VStack(alignment: .leading, spacing: 12) {
                     MetricItem(icon: "network", label: "出口 IP",
-                               value: ipInfo.ip ?? (ipInfo.failed ? "获取失败" : "—"), mono: true)
+                               value: ipInfo.ip ?? (ipInfo.failed ? String(localized: "获取失败") : "—"), mono: true)
                     MetricItem(icon: "globe.asia.australia", label: "位置", value: ipInfo.location ?? "—")
                     MetricItem(icon: "building.2", label: "运营商", value: ipInfo.org ?? "—")
                 }
@@ -179,7 +180,7 @@ struct OverviewView: View {
         }
     }
 
-    private func cardHeader(_ title: String, icon: String) -> some View {
+    private func cardHeader(_ title: LocalizedStringKey, icon: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.accentColor)
             Text(title).font(.system(size: 15, weight: .semibold, design: .rounded))
@@ -247,7 +248,8 @@ struct OverviewView: View {
                     Image(systemName: "antenna.radiowaves.left.and.right")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Color.accentColor)
-                    Text(group?.now.isEmpty == false ? group!.now : "未选择节点")
+                    Text(group?.now.isEmpty == false ? group!.now : String(localized: "未选择节点"))
+
                         .font(.system(size: 15, weight: .semibold, design: .rounded))
                         .foregroundStyle(.primary)
                         .lineLimit(1).truncationMode(.middle).frame(maxWidth: 185, alignment: .leading)
@@ -375,7 +377,7 @@ struct OverviewView: View {
             }
         }
         .task {
-            kernelVersion = await Task.detached { SystemInfo.kernelVersion() }.value ?? "未安装"
+            kernelVersion = await Task.detached { SystemInfo.kernelVersion() }.value ?? String(localized: "未安装")
         }
     }
 
@@ -512,7 +514,7 @@ private struct Sparkline: View {
 /// 卡片内的指标条目：图标 + 标签 + 数值（无独立卡片背景）。
 private struct MetricItem: View {
     let icon: String
-    let label: String
+    let label: LocalizedStringKey
     let value: String
     var mono: Bool = false
 

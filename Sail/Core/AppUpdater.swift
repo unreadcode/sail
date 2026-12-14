@@ -178,14 +178,14 @@ final class AppUpdater {
 
     nonisolated private static func fetchLatest() async throws -> Release {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else {
-            throw KernelError.message("更新地址无效")
+            throw KernelError.message(String(localized: "更新地址无效"))
         }
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("Sail", forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            throw KernelError.message("检查更新失败（HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1)）")
+            throw KernelError.message(String(localized: "检查更新失败（HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1)）"))
         }
         struct Asset: Decodable { let name: String; let browser_download_url: String }
         struct GHRelease: Decodable { let tag_name: String; let html_url: String; let body: String?; let assets: [Asset] }
@@ -202,14 +202,14 @@ final class AppUpdater {
         let installPath = Bundle.main.bundlePath
         let parent = (installPath as NSString).deletingLastPathComponent
         guard FileManager.default.isWritableFile(atPath: parent) else {
-            throw KernelError.message("无法写入 \(parent)，请把 Sail 拖到「应用程序」后再更新")
+            throw KernelError.message(String(localized: "无法写入 \(parent)，请把 Sail 拖到「应用程序」后再更新"))
         }
         let fm = FileManager.default
         let work = zip.deletingLastPathComponent()
         let extract = work.appendingPathComponent("extract")
         try run("/usr/bin/ditto", ["-x", "-k", zip.path, extract.path])
         let newApp = extract.appendingPathComponent("Sail.app")
-        guard fm.fileExists(atPath: newApp.path) else { throw KernelError.message("更新包内未找到 Sail.app") }
+        guard fm.fileExists(atPath: newApp.path) else { throw KernelError.message(String(localized: "更新包内未找到 Sail.app")) }
         // 验签：仅做完整性校验（ad-hoc 无法验来源真伪），挡住损坏 / 半截下载
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path])
 
@@ -243,7 +243,7 @@ final class AppUpdater {
         p.standardOutput = Pipe(); p.standardError = Pipe()
         try p.run(); p.waitUntilExit()
         guard p.terminationStatus == 0 else {
-            throw KernelError.message("\((tool as NSString).lastPathComponent) 失败（\(p.terminationStatus)）")
+            throw KernelError.message(String(localized: "\((tool as NSString).lastPathComponent) 失败（\(p.terminationStatus)）"))
         }
     }
 
@@ -292,7 +292,7 @@ private final class ProgressDownloader: NSObject, URLSessionDownloadDelegate, @u
 
     func urlSession(_ s: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
-            finish(.failure(KernelError.message("下载失败（HTTP \(http.statusCode)）"))); return
+            finish(.failure(KernelError.message(String(localized: "下载失败（HTTP \(http.statusCode)）")))); return
         }
         // 回调返回后临时文件即被删，必须同步搬走（搬到独立工作目录，供后续解压）
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("sail-update-\(UUID().uuidString)")

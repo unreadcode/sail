@@ -8,9 +8,9 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .system: "系统"
-        case .light: "浅色"
-        case .dark: "深色"
+        case .system: String(localized: "系统")
+        case .light: String(localized: "浅色")
+        case .dark: String(localized: "深色")
         }
     }
     /// 对应的 NSAppearance；系统为 nil（跟随系统）。
@@ -33,11 +33,11 @@ enum DNSProvider: String, CaseIterable, Identifiable, Codable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .system: "系统 DNS"
-        case .alidnsDoh: "阿里 DoH"
-        case .alidnsUdp: "阿里 UDP"
-        case .dnspodDoh: "腾讯 DNSPod DoH"
-        case .dnspodUdp: "腾讯 DNSPod UDP"
+        case .system: String(localized: "系统 DNS")
+        case .alidnsDoh: String(localized: "阿里 DoH")
+        case .alidnsUdp: String(localized: "阿里 UDP")
+        case .dnspodDoh: String(localized: "腾讯 DNSPod DoH")
+        case .dnspodUdp: String(localized: "腾讯 DNSPod UDP")
         case .cloudflareDoh: "Cloudflare DoH"
         case .cloudflareUdp: "Cloudflare UDP"
         case .googleDoh: "Google DoH"
@@ -127,13 +127,13 @@ enum KernelLogLevel: String, CaseIterable, Identifiable, Codable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .trace: "跟踪"
-        case .debug: "调试"
-        case .info: "信息"
-        case .warn: "警告"
-        case .error: "错误"
-        case .fatal: "致命"
-        case .panic: "崩溃"
+        case .trace: String(localized: "跟踪")
+        case .debug: String(localized: "调试")
+        case .info: String(localized: "信息")
+        case .warn: String(localized: "警告")
+        case .error: String(localized: "错误")
+        case .fatal: String(localized: "致命")
+        case .panic: String(localized: "崩溃")
         }
     }
 }

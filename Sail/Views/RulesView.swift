@@ -146,12 +146,12 @@ nonisolated private func ruleKindLabel(_ kind: String, value: String = "") -> St
     }
     return switch kind {
     case "ip_is_private": RuleMatch.geoip.label
-    case "port_range": "端口范围"
-    case "source_ip_cidr": "源 IP 段"
-    case "sniff": "嗅探"
-    case "hijack-dns": "DNS 劫持"
+    case "port_range": String(localized: "端口范围")
+    case "source_ip_cidr": String(localized: "源 IP 段")
+    case "sniff": String(localized: "嗅探")
+    case "hijack-dns": String(localized: "DNS 劫持")
     case "logical": RuleMatch.inline.label
-    case "rule": "规则"
+    case "rule": String(localized: "规则")
     default: kind
     }
 }
@@ -161,8 +161,8 @@ nonisolated private func ruleTargetLabel(_ target: String) -> String {
         return action.label
     }
     return switch target {
-    case "sniff": "嗅探"
-    case "hijack-dns": "DNS 劫持"
+    case "sniff": String(localized: "嗅探")
+    case "hijack-dns": String(localized: "DNS 劫持")
     default: target
     }
 }
@@ -187,8 +187,8 @@ private struct RuleListDivider: View {
 
 private struct RuleListHeader<Trailing: View>: View {
     let count: Int
-    let summary: String
-    let searchPlaceholder: String
+    let summary: LocalizedStringKey
+    let searchPlaceholder: LocalizedStringKey
     @Binding var search: String
     @ViewBuilder var trailing: () -> Trailing
 
@@ -232,7 +232,7 @@ private struct RuleListHeader<Trailing: View>: View {
 }
 
 private extension RuleListHeader where Trailing == EmptyView {
-    init(count: Int, summary: String, searchPlaceholder: String, search: Binding<String>) {
+    init(count: Int, summary: LocalizedStringKey, searchPlaceholder: LocalizedStringKey, search: Binding<String>) {
         self.count = count
         self.summary = summary
         self.searchPlaceholder = searchPlaceholder
@@ -290,7 +290,7 @@ private struct RuleListRow: View {
         HStack(spacing: 12) {
             leading
             VStack(alignment: .leading, spacing: 2) {
-                Text(title.isEmpty ? "（空）" : title)
+                Text(title.isEmpty ? String(localized: "（空）") : title)
                     .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -328,7 +328,7 @@ private func ruleTargetColor(_ target: String) -> Color {
     }
 }
 
-private func ruleListPlaceholder(_ title: String, _ desc: String, system: String) -> some View {
+private func ruleListPlaceholder(_ title: LocalizedStringKey, _ desc: LocalizedStringKey, system: String) -> some View {
     VStack(spacing: 12) {
         Image(systemName: system).font(.system(size: 30)).foregroundStyle(.tertiary)
         VStack(spacing: 4) {
@@ -446,7 +446,7 @@ private struct SubscriptionRulesView: View {
                 ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, r in
                     RuleListRow(
                         title: r.value.isEmpty ? r.kindLabel : r.value,
-                        subtitle: r.value.isEmpty ? "规则" : r.kindLabel,
+                        subtitle: r.value.isEmpty ? String(localized: "规则") : r.kindLabel,
                         target: r.targetLabel,
                         targetColor: ruleTargetColor(r.target)
                     )
@@ -539,7 +539,7 @@ private struct EffectiveRulesView: View {
             if !runner.isRunning {
                 ruleListPlaceholder("内核未运行", "启动内核后这里显示当前生效的最终规则", system: "bolt.horizontal.circle")
             } else if let error {
-                ruleListPlaceholder("读取失败", error, system: "exclamationmark.triangle")
+                ruleListPlaceholder("读取失败", LocalizedStringKey(error), system: "exclamationmark.triangle")
             } else if rules.isEmpty && !loading {
                 ruleListPlaceholder("暂无生效规则", "内核未加载任何路由规则", system: "tray")
             } else {
@@ -582,7 +582,7 @@ private struct EffectiveRulesView: View {
                 ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, r in
                     RuleListRow(
                         title: r.value.isEmpty ? r.kindLabel : r.value,
-                        subtitle: r.value.isEmpty ? "规则" : r.kindLabel,
+                        subtitle: r.value.isEmpty ? String(localized: "规则") : r.kindLabel,
                         target: r.targetLabel,
                         targetColor: ruleTargetColor(r.target)
                     )
@@ -603,7 +603,7 @@ private struct EffectiveRulesView: View {
         do {
             rules = try await Self.fetch()
         } catch {
-            self.error = "无法读取 clash_api /rules：\(error.localizedDescription)"
+            self.error = String(localized: "无法读取 clash_api /rules：\(error.localizedDescription)")
         }
     }
 
@@ -668,8 +668,8 @@ private struct NativeRuleRow: View {
     /// 「走订阅」显示订阅名（已删除则标明，该规则此时不生效）；其余沿用 targetLabel。
     private var displayTarget: String {
         guard let sid = rule.subscriptionID else { return rule.targetLabel }
-        guard let sub = SubscriptionStore.shared.subscriptions.first(where: { $0.id == sid }) else { return "订阅已删除" }
-        return "订阅：\(sub.name.isEmpty ? "未命名" : sub.name)"
+        guard let sub = SubscriptionStore.shared.subscriptions.first(where: { $0.id == sid }) else { return String(localized: "订阅已删除") }
+        return String(localized: "订阅：\(sub.name.isEmpty ? String(localized: "未命名") : sub.name)")
     }
 
     var body: some View {
@@ -697,7 +697,7 @@ private struct NativeRuleRow: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
             VStack(alignment: .leading, spacing: 2) {
-                Text(rule.value.isEmpty ? "（空）" : rule.value)
+                Text(rule.value.isEmpty ? String(localized: "（空）") : rule.value)
                     .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -915,7 +915,8 @@ private struct RuleEditSheet: View {
                     if !subscriptions.subscriptions.isEmpty {
                         Divider()
                         ForEach(subscriptions.subscriptions) { sub in
-                            Text("走订阅：\(sub.name.isEmpty ? "未命名" : sub.name)")
+                            Text("走订阅：\(sub.name.isEmpty ? String(localized: "未命名") : sub.name)")
+
                                 .tag(subscriptionPrefix + sub.id.uuidString)
                         }
                     }

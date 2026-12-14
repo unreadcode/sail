@@ -14,7 +14,7 @@ final class MixinStore {
         case mixinWins      // Mixin 覆盖生成值
         case generatedWins  // 生成值优先，Mixin 只补缺失键
         var id: String { rawValue }
-        var label: String { self == .mixinWins ? "Mixin 覆盖" : "生成优先(仅补缺)" }
+        var label: String { self == .mixinWins ? String(localized: "Mixin 覆盖") : String(localized: "生成优先(仅补缺)") }
     }
 
     private(set) var enabled = false

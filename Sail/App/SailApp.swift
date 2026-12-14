@@ -219,16 +219,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // 有新版本：置顶高亮一个下载入口（菜单栏常驻，比埋在设置里更易被看到）
         let updater = AppUpdater.shared
         if updater.installing {
-            let item = NSMenuItem(title: "⏳ 正在下载并安装更新…", action: nil, keyEquivalent: "")
+            let item = NSMenuItem(title: String(localized: "⏳ 正在下载并安装更新…"), action: nil, keyEquivalent: "")
             item.isEnabled = false
             menu.addItem(item); menu.addItem(.separator())
         } else if updater.updateAvailable, let v = updater.latest?.version {
-            let item = trayItem("🆕 发现新版本 v\(v)，点击更新", #selector(downloadUpdateFromTray))
+            let item = trayItem(String(localized: "🆕 发现新版本 v\(v)，点击更新"), #selector(downloadUpdateFromTray))
             menu.addItem(item)
             menu.addItem(.separator())
         }
 
-        menu.addItem(trayItem("显示主界面", #selector(showMainWindow)))
+        menu.addItem(trayItem(String(localized: "显示主界面"), #selector(showMainWindow)))
         menu.addItem(.separator())
 
         // 代理分组（订阅自带 proxy-groups）：每组一个子菜单，selector 组可点选成员切换、
@@ -238,14 +238,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let groups = ProxyGroupStore.shared.groups
         if !groups.isEmpty {
             // 顶层只放一个「分组」二级菜单，展开才是各分组；再展开是组内成员（三级），避免菜单被一堆分组刷满
-            let groupsRoot = NSMenuItem(title: "分组", action: nil, keyEquivalent: "")
+            let groupsRoot = NSMenuItem(title: String(localized: "分组"), action: nil, keyEquivalent: "")
             let groupsMenu = NSMenu()
             for group in groups {
                 let isSelector = group.kind == .selector
                 let groupItem = NSMenuItem(title: Self.trayTruncate(group.name), action: nil, keyEquivalent: "")
                 let submenu = NSMenu()
                 if !isSelector {
-                    let note = NSMenuItem(title: "自动（内核按延迟选择）", action: nil, keyEquivalent: "")
+                    let note = NSMenuItem(title: String(localized: "自动（内核按延迟选择）"), action: nil, keyEquivalent: "")
                     note.isEnabled = false
                     submenu.addItem(note)
                 }
@@ -265,13 +265,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             groupsRoot.submenu = groupsMenu
             menu.addItem(groupsRoot)
         } else {
-            let note = NSMenuItem(title: "暂无分组（先到「订阅」添加）", action: nil, keyEquivalent: "")
+            let note = NSMenuItem(title: String(localized: "暂无分组（先到「订阅」添加）"), action: nil, keyEquivalent: "")
             note.isEnabled = false
             menu.addItem(note)
         }
         menu.addItem(.separator())
 
-        let header = NSMenuItem(title: "代理模式", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: String(localized: "代理模式"), action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         for mode in ProxyMode.allCases {
@@ -282,21 +282,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         menu.addItem(.separator())
 
-        let sp = trayItem("系统代理", #selector(toggleSystemProxyFromTray))
+        let sp = trayItem(String(localized: "系统代理"), #selector(toggleSystemProxyFromTray))
         sp.state = s.systemProxyEnabled ? .on : .off
         menu.addItem(sp)
-        let tun = trayItem("虚拟网卡 (TUN)", #selector(toggleTunFromTray))
+        let tun = trayItem(String(localized: "虚拟网卡 (TUN)"), #selector(toggleTunFromTray))
         tun.state = s.tunEnabled ? .on : .off
         menu.addItem(tun)
         menu.addItem(.separator())
 
-        let restart = trayItem("重启内核", #selector(restartKernelFromTray))
+        let restart = trayItem(String(localized: "重启内核"), #selector(restartKernelFromTray))
         restart.isEnabled = !KernelRunner.shared.isBusy
         menu.addItem(restart)
         menu.addItem(.separator())
 
         // 用自定义动作而非 terminate:，避免 macOS 给「退出」自动加系统图标
-        let quit = NSMenuItem(title: "退出 Sail", action: #selector(quitApp), keyEquivalent: "q")
+        let quit = NSMenuItem(title: String(localized: "退出 Sail"), action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
     }

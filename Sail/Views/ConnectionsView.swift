@@ -8,7 +8,16 @@ struct ConnectionsView: View {
     @State private var search = ""
     @State private var sort: Sort = .download
 
-    enum Sort: String, CaseIterable { case download = "下行", upload = "上行", recent = "最新" }
+    enum Sort: String, CaseIterable {
+        case download = "下行", upload = "上行", recent = "最新"
+        var label: String {
+            switch self {
+            case .download: String(localized: "下行")
+            case .upload: String(localized: "上行")
+            case .recent: String(localized: "最新")
+            }
+        }
+    }
 
     private var conns: [TrafficMonitor.Conn] {
         let base = monitor.connectionList.filter { c in
@@ -69,7 +78,7 @@ struct ConnectionsView: View {
 
             HStack(spacing: 10) {
                 Picker("", selection: $sort) {
-                    ForEach(Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    ForEach(Sort.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -104,7 +113,8 @@ struct ConnectionsView: View {
         .scrollIndicators(.hidden)
     }
 
-    private func placeholder(_ title: String, _ desc: String, system: String) -> some View {
+    private func placeholder(_ title: LocalizedStringKey, _ desc: LocalizedStringKey, system: String)
+ -> some View {
         VStack(spacing: 12) {
             Image(systemName: system).font(.system(size: 30)).foregroundStyle(.tertiary)
             VStack(spacing: 4) {

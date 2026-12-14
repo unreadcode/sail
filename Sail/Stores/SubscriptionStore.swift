@@ -170,7 +170,7 @@ final class SubscriptionStore {
             let result = try await Self.fetchNodes(from: url, userAgent: ua, timeoutSec: timeout, proxyPort: proxyPort)
             await applyRefreshResult(id,
                                      nodes: result.nodes,
-                                     autoName: result.remoteName ?? "订阅 \(autoNameIndex ?? idx)",
+                                     autoName: result.remoteName ?? String(localized: "订阅 \(autoNameIndex ?? idx)"),
                                      traffic: (result.upload, result.download, result.total, result.expire),
                                      clashText: result.clashText,
                                      proxyPort: proxyPort)
@@ -179,7 +179,7 @@ final class SubscriptionStore {
             guard let i = subscriptions.firstIndex(where: { $0.id == id }) else { return }
             subscriptions[i].lastError = (error as? KernelError)?.description ?? error.localizedDescription
             if subscriptions[i].name.isEmpty {
-                subscriptions[i].name = "订阅 \(autoNameIndex ?? i)"
+                subscriptions[i].name = String(localized: "订阅 \(autoNameIndex ?? i)")
             }
         }
         save()
@@ -198,7 +198,7 @@ final class SubscriptionStore {
             let proxyPort = (viaProxy && KernelRunner.shared.isRunning) ? SettingsStore.shared.mixedPort : nil
             guard let nodes = await Self.parse(text, userAgent: sub.userAgent, timeoutSec: sub.timeoutSec, proxyPort: proxyPort),
                   !nodes.isEmpty else {
-                throw KernelError.message("未解析到节点（暂不支持该本地订阅格式？）")
+                throw KernelError.message(String(localized: "未解析到节点（暂不支持该本地订阅格式？）"))
             }
             await applyRefreshResult(id,
                                      nodes: nodes,
@@ -394,7 +394,7 @@ final class SubscriptionStore {
         let custom = userAgent.trimmingCharacters(in: .whitespaces)
         if !custom.isEmpty { uas.append(custom) }
         for u in userAgents where !uas.contains(u) { uas.append(u) }
-        var lastError: Error = KernelError.message("未解析到节点（暂不支持该订阅格式？）")
+        var lastError: Error = KernelError.message(String(localized: "未解析到节点（暂不支持该订阅格式？）"))
         for ua in uas {
             let text: String
             let resp: HTTPURLResponse
@@ -491,7 +491,7 @@ final class SubscriptionStore {
 
     private static func fetchText(_ urlString: String, userAgent: String, timeoutSec: Int = 60, proxyPort: Int? = nil) async throws -> (String, HTTPURLResponse) {
         guard let url = URL(string: urlString), url.scheme?.hasPrefix("http") == true else {
-            throw KernelError.message("订阅链接无效")
+            throw KernelError.message(String(localized: "订阅链接无效"))
         }
         var req = URLRequest(url: url, timeoutInterval: TimeInterval(max(5, timeoutSec)))
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")

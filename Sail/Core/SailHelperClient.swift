@@ -26,9 +26,9 @@ enum SailHelperClient {
 
     /// 让 helper 以 root 起内核。返回 (是否成功, 错误信息)。
     static func startKernel(config: String) async -> (Bool, String?) {
-        guard let r = await request(["cmd": "start", "config": config]) else { return (false, "无法连接 helper") }
+        guard let r = await request(["cmd": "start", "config": config]) else { return (false, String(localized: "无法连接 helper")) }
         if r["ok"] as? Bool == true { return (true, nil) }
-        return (false, r["error"] as? String ?? "未知错误")
+        return (false, r["error"] as? String ?? String(localized: "未知错误"))
     }
 
     static func stopKernel() async -> Bool {

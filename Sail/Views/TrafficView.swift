@@ -11,10 +11,10 @@ struct TrafficView: View {
         var id: String { rawValue }
         var label: String {
             switch self {
-            case .domain: "域名"
-            case .process: "应用"
-            case .network: "协议"
-            case .chain: "出站"
+            case .domain: String(localized: "域名")
+            case .process: String(localized: "应用")
+            case .network: String(localized: "协议")
+            case .chain: String(localized: "出站")
             }
         }
     }

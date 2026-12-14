@@ -26,7 +26,7 @@ struct UpdateWindowView: View {
 
             // 更新日志
             ScrollView {
-                changelogBody(updater.changelog ?? "本次更新暂无说明。")
+                changelogBody(updater.changelog ?? String(localized: "本次更新暂无说明。"))
                     .font(.system(size: 12.5))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -81,7 +81,8 @@ struct UpdateWindowView: View {
         }
     }
 
-    private func progressLine(_ text: String) -> some View {
+    private func progressLine(_ text: LocalizedStringKey)
+ -> some View {
         HStack(spacing: 10) {
             ProgressView().progressViewStyle(.linear).frame(maxWidth: .infinity)
             Text(text).font(.caption).foregroundStyle(.secondary)

@@ -11,11 +11,11 @@ struct SettingsView: View {
         var id: String { rawValue }
         var label: String {
             switch self {
-            case .general: return "常规"
+            case .general: return String(localized: "常规")
             case .singBox: return "sing-box"
-            case .advanced: return "高级"
+            case .advanced: return String(localized: "高级")
             case .mixin: return "Mixin"
-            case .about: return "关于"
+            case .about: return String(localized: "关于")
             }
         }
         var icon: String {
@@ -149,7 +149,7 @@ private extension NSView {
 // MARK: - 通用设置行
 
 @ViewBuilder
-private func settingRow<Trailing: View>(_ label: String, _ desc: String,
+private func settingRow<Trailing: View>(_ label: LocalizedStringKey, _ desc: LocalizedStringKey,
                                         @ViewBuilder trailing: () -> Trailing) -> some View {
     HStack(spacing: 16) {
         VStack(alignment: .leading, spacing: 2) {
@@ -230,12 +230,12 @@ private struct SingBoxCard: View {
     @State private var showingTUN = false
     @FocusState private var portFocused: Bool
     @FocusState private var focusedDomainRuleID: UUID?
-    private let dnsStrategyLabels = ["ipv4_only": "仅 IPv4", "prefer_ipv4": "优先 IPv4", "prefer_ipv6": "优先 IPv6"]
+    private let dnsStrategyLabels = ["ipv4_only": String(localized: "仅 IPv4"), "prefer_ipv4": String(localized: "优先 IPv4"), "prefer_ipv6": String(localized: "优先 IPv6")]
 
     private static let dateFmt: DateFormatter = {
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm"; return f
     }()
-    private var geoDesc: String {
+    private var geoDesc: LocalizedStringKey {
         if let err = geo.lastError { return "更新失败：\(err)" }
         if let date = geo.lastUpdated { return "本地规则 · 上次更新 \(Self.dateFmt.string(from: date))" }
         return "当前用远程规则（每次启动联网拉取）；点更新下到本地"
@@ -423,7 +423,7 @@ private struct SingBoxCard: View {
 
     private func commitPort() {
         guard let port = Int(portText), (1...65535).contains(port) else {
-            portError = "端口需为 1-65535 的数字"
+            portError = String(localized: "端口需为 1-65535 的数字")
             return
         }
         store.setMixedPort(port)
@@ -445,13 +445,13 @@ private struct SingBoxCard: View {
         for draft in domainRuleDrafts {
             let text = draft.suffixText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else {
-                errors[draft.id] = "不能为空"
+                errors[draft.id] = String(localized: "不能为空")
                 continue
             }
             let validation = SettingsStore.validatedDomainMatchers([draft.suffixText])
             guard validation.isValid else {
                 let invalid = validation.invalid.isEmpty ? [draft.suffixText] : validation.invalid
-                errors[draft.id] = "格式无效：\(invalid.prefix(3).joined(separator: ", "))"
+                errors[draft.id] = String(localized: "格式无效：\(invalid.prefix(3).joined(separator: ", "))")
                 continue
             }
             var rule = DomainDNSRule()
@@ -618,7 +618,7 @@ struct TUNSettingsSheet: View {
 
     private var divider: some View { Divider().padding(.leading, 16) }
 
-    private func row2<T: View>(_ label: String, _ desc: String, @ViewBuilder trailing: () -> T) -> some View {
+    private func row2<T: View>(_ label: LocalizedStringKey, _ desc: LocalizedStringKey, @ViewBuilder trailing: () -> T) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label).font(.system(size: 13, weight: .medium))
@@ -775,7 +775,7 @@ private struct AdvancedCard: View {
 
     private func commitTimeout() {
         guard let timeout = Int(timeoutText), SettingsStore.validLatencyTimeoutRange.contains(timeout) else {
-            timeoutError = "超时时间需为 1000-60000 ms"
+            timeoutError = String(localized: "超时时间需为 1000-60000 ms")
             return
         }
         store.setLatencyTimeout(timeout)
@@ -785,7 +785,7 @@ private struct AdvancedCard: View {
 
     private func commitLatencyURL() {
         guard SettingsStore.validLatencyTestURL(latencyURLText) != nil else {
-            latencyURLError = "请输入有效的 http/https URL"
+            latencyURLError = String(localized: "请输入有效的 http/https URL")
             return
         }
         store.setLatencyTestURL(latencyURLText)
@@ -795,7 +795,7 @@ private struct AdvancedCard: View {
 
     private func commitInterval() {
         guard let interval = Int(intervalText), SettingsStore.validLatencyIntervalRange.contains(interval) else {
-            intervalError = "检查间隔需为 10-3600 秒"
+            intervalError = String(localized: "检查间隔需为 10-3600 秒")
             return
         }
         store.setLatencyInterval(interval)
@@ -868,7 +868,7 @@ private struct MixinCard: View {
                         .disabled(checking || !draftValid)
                         .help("用合并后的配置跑 sing-box check，确认能起来再应用")
                         if let r = checkResult {
-                            Label(r.ok ? "校验通过" : r.msg, systemImage: r.ok ? "checkmark.circle" : "xmark.octagon")
+                            Label(r.ok ? String(localized: "校验通过") : r.msg, systemImage: r.ok ? "checkmark.circle" : "xmark.octagon")
                                 .font(.caption).foregroundStyle(r.ok ? .green : .red)
                                 .lineLimit(2).truncationMode(.middle)
                         }
@@ -986,7 +986,8 @@ private struct AboutCard: View {
         }
         .task {
             let v = await Task.detached { SystemInfo.kernelVersion() }.value
-            kernelVersion = v ?? "未安装"
+            kernelVersion = v ?? String(localized: "未安装")
+
             if updater.latest == nil { await updater.check() }
         }
     }

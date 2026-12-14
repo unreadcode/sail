@@ -6,9 +6,9 @@ enum ProxyMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .rule: "规则"
-        case .global: "全局"
-        case .direct: "直连"
+        case .rule: String(localized: "规则")
+        case .global: String(localized: "全局")
+        case .direct: String(localized: "直连")
         }
     }
 }

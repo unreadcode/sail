@@ -78,7 +78,7 @@ final class GeoData {
 
     nonisolated private static func download(_ urlString: String, to dest: URL, proxyPort: Int?) async throws {
         guard let url = URL(string: urlString) else {
-            throw NSError(domain: "geo", code: -1, userInfo: [NSLocalizedDescriptionKey: "URL 无效"])
+            throw NSError(domain: "geo", code: -1, userInfo: [NSLocalizedDescriptionKey: String(localized: "URL 无效")])
         }
         let cfg = URLSessionConfiguration.ephemeral
         if let port = proxyPort {
@@ -96,13 +96,13 @@ final class GeoData {
         let (data, resp) = try await session.data(for: URLRequest(url: url, timeoutInterval: 30))
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
             throw NSError(domain: "geo", code: (resp as? HTTPURLResponse)?.statusCode ?? -1,
-                          userInfo: [NSLocalizedDescriptionKey: "下载失败 HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1)"])
+                          userInfo: [NSLocalizedDescriptionKey: String(localized: "下载失败 HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1)")])
         }
         // 完整性校验：sing-box .srs 以魔数 "SRS" 开头。上游不发布哈希，故用结构校验挡住
         // 限速 HTML 页 / 404 错误页 / 半截下载（这些不是 SRS 头或体积过小）。
         guard data.count > 64, data.prefix(3).elementsEqual([0x53, 0x52, 0x53]) else {
             throw NSError(domain: "geo", code: -2,
-                          userInfo: [NSLocalizedDescriptionKey: "校验失败：返回内容不是有效的规则集（可能是限速页或被劫持的内容）"])
+                          userInfo: [NSLocalizedDescriptionKey: String(localized: "校验失败：返回内容不是有效的规则集（可能是限速页或被劫持的内容）")])
         }
         let tmp = dest.appendingPathExtension("tmp")
         try data.write(to: tmp)

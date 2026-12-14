@@ -77,6 +77,6 @@ final class IPInfo {
         let region = obj["regionName"] as? String ?? ""
         let loc = [country, city.isEmpty ? region : city].filter { !$0.isEmpty }.joined(separator: " · ")
         let org = (obj["isp"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (obj["org"] as? String) ?? ""
-        return Result(ip: ip, location: loc.isEmpty ? "未知" : loc, org: org)
+        return Result(ip: ip, location: loc.isEmpty ? String(localized: "未知") : loc, org: org)
     }
 }

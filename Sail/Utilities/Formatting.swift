@@ -19,7 +19,7 @@ func formatUptime(_ sec: Int) -> String {
     let d = sec / 86400
     let h = (sec % 86400) / 3600
     let m = (sec % 3600) / 60
-    if d > 0 { return "\(d) 天 \(h) 小时" }
-    if h > 0 { return "\(h) 小时 \(m) 分" }
-    return "\(m) 分 \(sec % 60) 秒"
+    if d > 0 { return String(localized: "\(d) 天 \(h) 小时") }
+    if h > 0 { return String(localized: "\(h) 小时 \(m) 分") }
+    return String(localized: "\(m) 分 \(sec % 60) 秒")
 }

@@ -106,7 +106,7 @@ final class KernelRunner {
 
         guard FileManager.default.fileExists(atPath: KernelPaths.binary.path) else {
             runState = .stopped   // 复位占位，否则卡死在 .starting（isBusy 永真）
-            errorMessage = "未检测到内核，请先到「设置」安装 sing-box"
+            errorMessage = String(localized: "未检测到内核，请先到「设置」安装 sing-box")
             disableSystemProxyIfNeeded()   // 内核起不来：撤掉系统代理，避免指向死端口黑洞断网
             return
         }
@@ -127,7 +127,7 @@ final class KernelRunner {
                 let ok = await HelperManager.install()
                 if !ok {
                     runState = .stopped
-                    errorMessage = "未能安装 TUN 特权组件（需管理员授权）"
+                    errorMessage = String(localized: "未能安装 TUN 特权组件（需管理员授权）")
                     disableSystemProxyIfNeeded()
                     return
                 }
@@ -144,7 +144,7 @@ final class KernelRunner {
         }
 
         let useHelper = SettingsStore.shared.tunEnabled && HelperManager.isInstalled
-        appendLogs(["[启动] \(useHelper ? "TUN(root) 模式" : "用户态")"])
+        appendLogs([useHelper ? String(localized: "[启动] TUN(root) 模式") : String(localized: "[启动] 用户态")])
 
         // 用户态启动前，确保 mixed 端口真正空出来再 spawn。关 TUN 是「停 root 内核 → 起用户态内核」，两者绑同一 7890。
         // 关键：单次 stopKernel 不可靠——TUN 优雅拆除慢 / helper 忙时它会在 root 内核真正退出前就返回甚至超时，
@@ -168,14 +168,14 @@ final class KernelRunner {
                 if runState != .starting { return }
                 waited += 1
                 if waited == 1 || waited % 8 == 0 {
-                    appendLogs(["[启动] mixed 端口 \(port) 暂不可绑定（多为上个内核连接的 TIME_WAIT 残留，最长约 30s 自解），等待中…(\(waited))"])
+                    appendLogs([String(localized: "[启动] mixed 端口 \(port) 暂不可绑定（多为上个内核连接的 TIME_WAIT 残留，最长约 30s 自解），等待中…(\(waited))")])
                 }
                 try? await Task.sleep(for: .milliseconds(250))
             }
             if waited >= 140 {
-                appendLogs(["[启动] ⚠️ 等了 \(waited) 轮 mixed 端口 \(port) 仍不可绑定，仍尝试启动（可能失败）。"])
+                appendLogs([String(localized: "[启动] ⚠️ 等了 \(waited) 轮 mixed 端口 \(port) 仍不可绑定，仍尝试启动（可能失败）。")])
             } else if waited > 0 {
-                appendLogs(["[启动] mixed 端口 \(port) 已可绑定（等了 \(waited) 轮），继续启动内核。"])
+                appendLogs([String(localized: "[启动] mixed 端口 \(port) 已可绑定（等了 \(waited) 轮），继续启动内核。")])
             }
         }
 
@@ -186,9 +186,9 @@ final class KernelRunner {
                 let data = try JSONSerialization.data(withJSONObject: config)
                 let (ok, err) = await SailHelperClient.startKernel(config: String(decoding: data, as: UTF8.self))
                 guard ok else {
-                    let reason = err ?? "helper 启动失败"
-                    appendLogs(["[TUN] helper 启动内核失败：\(reason)"])
-                    throw KernelError.message("TUN 启动失败：\(reason)")
+                    let reason = err ?? String(localized: "helper 启动失败")
+                    appendLogs([String(localized: "[TUN] helper 启动内核失败：\(reason)")])
+                    throw KernelError.message(String(localized: "TUN 启动失败：\(reason)"))
                 }
                 // root/helper 模式下真正运行的是 /Library/Application Support/Sail/config.run.json。
                 // 同步写一份用户可读副本，避免用户目录 config.run.json 停留在上一次用户态配置。
@@ -196,7 +196,7 @@ final class KernelRunner {
                 ranViaHelper = true
                 process = nil
                 startedAt = Date()
-                appendLogs(["[TUN] 内核已由特权 helper 以 root 启动"])
+                appendLogs([String(localized: "[TUN] 内核已由特权 helper 以 root 启动")])
                 startHelperLogTail()   // tail root 内核日志
                 startHelperWatch()     // 监测崩溃并自动重启（守护在 .running 才动作，启动窗口内空转）
             } else {
@@ -244,7 +244,7 @@ final class KernelRunner {
             startedAt = nil
             ranViaHelper = false
             runState = .stopped
-            errorMessage = "启动失败：\(error.localizedDescription)"
+            errorMessage = String(localized: "启动失败：\(error.localizedDescription)")
             disableSystemProxyIfNeeded()
         }
     }
@@ -383,7 +383,7 @@ final class KernelRunner {
         await serialized {
             guard self.isRunning else { return }
             if let now = self.normalizedConfig(), now == self.lastAppliedConfig {
-                self.appendLogs(["配置无变化，跳过重启"])
+                self.appendLogs([String(localized: "配置无变化，跳过重启")])
                 return
             }
             await self.restartCore()
@@ -446,12 +446,12 @@ final class KernelRunner {
 
         // 异常退出。曾健康运行过（>30s）视作偶发崩溃，重置计数；瞬间退出多为坏配置，计数累加触顶。
         if uptime > 30 { crashCount = 0 }
-        let why = bySignal ? "内核被信号终止" : "内核异常退出（code \(code)）"
+        let why = bySignal ? String(localized: "内核被信号终止") : String(localized: "内核异常退出（code \(code)）")
 
         if crashCount < Self.maxAutoRestarts {
             crashCount += 1
             let delay = Double(crashCount)   // 1s / 2s / 3s 退避
-            errorMessage = "\(why)，\(Int(delay)) 秒后自动重启（第 \(crashCount) 次）…"
+            errorMessage = String(localized: "\(why)，\(Int(delay)) 秒后自动重启（第 \(crashCount) 次）…")
             // 重启期间不动系统代理：新内核会绑定同一端口，恢复后代理自然复通（避免反复开关代理）
             autoRestartTask?.cancel()
             autoRestartTask = Task { [weak self] in
@@ -461,7 +461,7 @@ final class KernelRunner {
             }
         } else {
             // 连续多次崩溃：放弃自动重启，撤系统代理兜底防黑洞
-            errorMessage = "\(why)。已连续 \(crashCount) 次异常退出，停止自动重启——请检查节点配置或查看日志。"
+            errorMessage = String(localized: "\(why)。已连续 \(crashCount) 次异常退出，停止自动重启——请检查节点配置或查看日志。")
             disableSystemProxyIfNeeded()
         }
     }
@@ -490,7 +490,7 @@ final class KernelRunner {
     /// helper 内核崩溃处理：复用直跑模式的限次退避自动重启逻辑。
     private func handleHelperCrash() {
         guard ranViaHelper, runState == .running else { return }
-        appendLogs(["[监测] 连续探测失败，判定 TUN(root) 内核已退出 → 进入自动重启（注意：若此时是误判，root 内核其实还活着，会与随后启动的内核抢 7890）"])
+        appendLogs([String(localized: "[监测] 连续探测失败，判定 TUN(root) 内核已退出 → 进入自动重启（注意：若此时是误判，root 内核其实还活着，会与随后启动的内核抢 7890）")])
         let uptime = startedAt.map { Date().timeIntervalSince($0) } ?? 0
         ranViaHelper = false
         startedAt = nil
@@ -500,11 +500,11 @@ final class KernelRunner {
         helperWatchTask = nil   // 当前 watch 正在退出
 
         if uptime > 30 { crashCount = 0 }   // 健康跑过 30s 视作偶发，重置计数
-        let why = "TUN 内核异常退出"
+        let why = String(localized: "TUN 内核异常退出")
         if crashCount < Self.maxAutoRestarts {
             crashCount += 1
             let delay = Double(crashCount)
-            errorMessage = "\(why)，\(Int(delay)) 秒后自动重启（第 \(crashCount) 次）…"
+            errorMessage = String(localized: "\(why)，\(Int(delay)) 秒后自动重启（第 \(crashCount) 次）…")
             autoRestartTask?.cancel()
             autoRestartTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(delay))
@@ -512,7 +512,7 @@ final class KernelRunner {
                 await self.start(auto: true)
             }
         } else {
-            errorMessage = "\(why)。已连续 \(crashCount) 次异常退出，停止自动重启——请检查节点配置或查看日志。"
+            errorMessage = String(localized: "\(why)。已连续 \(crashCount) 次异常退出，停止自动重启——请检查节点配置或查看日志。")
             disableSystemProxyIfNeeded()
         }
     }
@@ -865,23 +865,23 @@ final class KernelRunner {
             cfg = MixinStore.deepMerge(cfg, overlay, overlayWins: MixinStore.shared.priority == .mixinWins)
         }
         guard let data = try? JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted]) else {
-            return "生成配置失败"
+            return String(localized: "生成配置失败")
         }
-        guard FileManager.default.fileExists(atPath: KernelPaths.binary.path) else { return "未安装内核，无法校验" }
+        guard FileManager.default.fileExists(atPath: KernelPaths.binary.path) else { return String(localized: "未安装内核，无法校验") }
         return await Task.detached {
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("sail-check-\(UUID().uuidString).json")
             defer { try? FileManager.default.removeItem(at: tmp) }
-            guard (try? data.write(to: tmp)) != nil else { return "写临时配置失败" }
+            guard (try? data.write(to: tmp)) != nil else { return String(localized: "写临时配置失败") }
             let p = Process()
             p.executableURL = KernelPaths.binary
             p.arguments = ["check", "-c", tmp.path]
             let errPipe = Pipe(); p.standardError = errPipe; p.standardOutput = Pipe()
-            do { try p.run() } catch { return "无法运行内核校验" }
+            do { try p.run() } catch { return String(localized: "无法运行内核校验") }
             p.waitUntilExit()
             if p.terminationStatus == 0 { return nil }
             let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "配置校验失败（code \(p.terminationStatus)）" : trimmed
+            return trimmed.isEmpty ? String(localized: "配置校验失败（code \(p.terminationStatus)）") : trimmed
         }.value
     }
 }
