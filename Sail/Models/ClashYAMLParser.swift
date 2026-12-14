@@ -14,7 +14,9 @@ enum ClashYAMLParser {
     nonisolated static func parseProxies(_ yaml: String) -> [ProxyNode] {
         guard let value = topLevelValue(named: "proxies", in: yaml),
               let list = value as? [Any] else { return [] }
-        return list.compactMap { ($0 as? [String: Any]).flatMap(node(from:)) }
+        // 顶层 global-client-fingerprint：节点未写 client-fingerprint 时的默认指纹（mihomo 语义）。
+        let globalFP = str(topLevelValue(named: "global-client-fingerprint", in: yaml))
+        return list.compactMap { ($0 as? [String: Any]).flatMap { node(from: $0, globalFP: globalFP) } }
     }
 
     /// 订阅自带的路由：rules（规则字符串数组）。
@@ -59,7 +61,9 @@ enum ClashYAMLParser {
 
     // MARK: - Clash proxy → sing-box outbound
 
-    nonisolated private static func node(from p: [String: Any]) -> ProxyNode? {
+    nonisolated private static func node(from raw: [String: Any], globalFP: String = "") -> ProxyNode? {
+        var p = raw
+        if str(p["client-fingerprint"]).isEmpty, !globalFP.isEmpty { p["client-fingerprint"] = globalFP }
         let type = str(p["type"]).lowercased()
         let name = str(p["name"])
         let server = str(p["server"])
@@ -88,20 +92,14 @@ enum ClashYAMLParser {
             if !str(p["flow"]).isEmpty { o["flow"] = str(p["flow"]) }
             applyTransport(&o, p)
             if bool(p["tls"]) || p["reality-opts"] != nil {
-                var t = tls(p, defaultSNI: str(p["servername"]))
-                if let r = p["reality-opts"] as? [String: Any] {
-                    t["reality"] = ["enabled": true,
-                                    "public_key": str(r["public-key"]),
-                                    "short_id": str(r["short-id"])]
-                }
-                o["tls"] = t
+                o["tls"] = tlsWithReality(p, defaultSNI: str(p["servername"]))
             }
 
         case "trojan":
             o["type"] = "trojan"
             o["password"] = str(p["password"])
             applyTransport(&o, p)
-            o["tls"] = tls(p, defaultSNI: str(p["sni"]))
+            o["tls"] = tlsWithReality(p, defaultSNI: str(p["sni"]))
 
         case "hysteria2", "hy2":
             o["type"] = "hysteria2"
@@ -127,7 +125,11 @@ enum ClashYAMLParser {
         case "anytls":
             o["type"] = "anytls"
             o["password"] = str(p["password"])
-            o["tls"] = tls(p, defaultSNI: str(p["sni"]))
+            o["tls"] = tlsWithReality(p, defaultSNI: str(p["sni"]))
+            // 会话复用参数：Clash 为秒数（整数），sing-box 为时长字符串。
+            if let v = seconds(p["idle-session-check-interval"]) { o["idle_session_check_interval"] = v }
+            if let v = seconds(p["idle-session-timeout"]) { o["idle_session_timeout"] = v }
+            if p["min-idle-session"] != nil { o["min_idle_session"] = int(p["min-idle-session"]) }
 
         case "socks5", "socks":
             o["type"] = "socks"
@@ -210,6 +212,25 @@ enum ClashYAMLParser {
         let fp = str(p["client-fingerprint"])
         if !fp.isEmpty { t["utls"] = ["enabled": true, "fingerprint": fp] }
         return t
+    }
+
+    /// tls + 可选 reality-opts（vless / trojan / anytls 共用）；reality 缺指纹由 `UTLS.sanitize` 补默认。
+    nonisolated private static func tlsWithReality(_ p: [String: Any], defaultSNI: String) -> [String: Any] {
+        var t = tls(p, defaultSNI: defaultSNI)
+        if let r = p["reality-opts"] as? [String: Any] {
+            t["reality"] = ["enabled": true,
+                            "public_key": str(r["public-key"]),
+                            "short_id": str(r["short-id"])]
+        }
+        return t
+    }
+
+    /// Clash 秒数（整数或 "30"/"30s"）→ sing-box 时长字符串；无效返回 nil。
+    nonisolated private static func seconds(_ v: Any?) -> String? {
+        let s = str(v).trimmingCharacters(in: .whitespaces)
+        if let n = Int(s), n > 0 { return "\(n)s" }
+        if s.count > 1, s.last.map({ "smh".contains($0) }) == true, Int(s.dropLast()).map({ $0 > 0 }) == true { return s }
+        return nil
     }
 
     // MARK: - 取值工具

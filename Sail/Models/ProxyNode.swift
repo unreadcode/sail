@@ -20,11 +20,45 @@ struct ProxyNode: Codable, Identifiable, Equatable {
 
     /// 由 sing-box 出站字典构造节点（序列化为稳定 JSON 字符串）。
     nonisolated static func make(name: String, type: String, server: String, port: Int, outbound: [String: Any]) -> ProxyNode? {
+        var outbound = outbound
+        UTLS.sanitize(&outbound)
         guard !server.isEmpty, port > 0,
               let data = try? JSONSerialization.data(withJSONObject: outbound, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else { return nil }
         let display = name.isEmpty ? "\(server):\(port)" : name
         return ProxyNode(name: display, type: type, server: server, port: port, outboundJSON: json)
+    }
+}
+
+/// uTLS 指纹归一化 + reality 兜底。所有解析器出站都经 `ProxyNode.make` 走这里。
+/// sing-box 对指纹严格：未知值（`none`、大写 `Chrome` 等）直接 `FATAL unknown uTLS fingerprint`；
+/// reality 不带 utls 则 `FATAL uTLS is required by reality client`。一个坏节点会拖垮整份配置，故在落盘前修正。
+enum UTLS {
+    /// sing-box 支持的指纹（对内置 1.13.14 逐个 `sing-box check` 实测；换内核版本时复核）。
+    nonisolated static let supported: Set<String> = [
+        "chrome", "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle", "chrome_pq", "chrome_pq_psk",
+        "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized",
+    ]
+    /// reality 缺指纹时的默认值（与 mihomo 行为一致，避免内核拒启）。
+    nonisolated static let realityDefault = "chrome"
+
+    /// 归一化订阅给的指纹：小写化；`none`/空/不支持 → nil。
+    nonisolated static func normalize(_ fp: String?) -> String? {
+        guard let v = fp?.trimmingCharacters(in: .whitespaces).lowercased(), !v.isEmpty else { return nil }
+        return supported.contains(v) ? v : nil
+    }
+
+    /// 修正出站的 `tls.utls`：非法指纹丢弃；reality 开启而无有效指纹时补默认值。
+    nonisolated static func sanitize(_ outbound: inout [String: Any]) {
+        guard var t = outbound["tls"] as? [String: Any] else { return }
+        var fp: String?
+        if let u = t["utls"] as? [String: Any], (u["enabled"] as? Bool) ?? false {
+            fp = normalize(u["fingerprint"] as? String)
+        }
+        let realityOn = ((t["reality"] as? [String: Any])?["enabled"] as? Bool) ?? false
+        if fp == nil, realityOn { fp = realityDefault }
+        if let fp { t["utls"] = ["enabled": true, "fingerprint": fp] } else { t["utls"] = nil }
+        outbound["tls"] = t
     }
 }
 
@@ -129,7 +163,7 @@ enum ShareLinkParser {
         let tlsOn = (tlsRaw as? Bool == true) || ["tls", "true", "1"].contains(string(tlsRaw).lowercased())
         if tlsOn {
             outbound["tls"] = tls(sni: string(obj["sni"]).isEmpty ? string(obj["host"]) : string(obj["sni"]),
-                                  alpn: string(obj["alpn"]), insecure: false)
+                                  alpn: string(obj["alpn"]), insecure: false, fingerprint: string(obj["fp"]))
         }
         return node(name: name, type: "vmess", server: host, port: port, outbound: outbound)
     }
@@ -152,9 +186,7 @@ enum ShareLinkParser {
         case "tls":
             outbound["tls"] = tls(sni: q["sni"] ?? q["host"] ?? "", alpn: q["alpn"] ?? "", insecure: q["allowInsecure"] == "1", fingerprint: q["fp"])
         case "reality":
-            var t = tls(sni: q["sni"] ?? "", alpn: "", insecure: false, fingerprint: q["fp"])
-            t["reality"] = ["enabled": true, "public_key": q["pbk"] ?? "", "short_id": q["sid"] ?? ""]
-            outbound["tls"] = t
+            outbound["tls"] = realityTLS(q)
         default: break
         }
         return node(name: parsed.name, type: "vless", server: parsed.host, port: parsed.port, outbound: outbound)
@@ -170,7 +202,11 @@ enum ShareLinkParser {
             "server": parsed.host, "server_port": parsed.port,
             "password": parsed.user,
         ]
-        outbound["tls"] = tls(sni: q["sni"] ?? q["peer"] ?? parsed.host, alpn: q["alpn"] ?? "", insecure: q["allowInsecure"] == "1", fingerprint: q["fp"])
+        if (q["security"] ?? "").lowercased() == "reality" {
+            outbound["tls"] = realityTLS(q)
+        } else {
+            outbound["tls"] = tls(sni: q["sni"] ?? q["peer"] ?? parsed.host, alpn: q["alpn"] ?? "", insecure: q["allowInsecure"] == "1", fingerprint: q["fp"])
+        }
         if let t = transport(net: q["type"] ?? "", path: q["path"] ?? q["serviceName"] ?? "", host: q["host"] ?? "", type: q["headerType"] ?? "") {
             outbound["transport"] = t
         }
@@ -234,6 +270,7 @@ enum ShareLinkParser {
         if !sni.isEmpty { t["server_name"] = sni }
         if q["insecure"] == "1" || q["allowInsecure"] == "1" { t["insecure"] = true }
         if let alpn = q["alpn"], !alpn.isEmpty { t["alpn"] = alpn.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } }
+        if let fp = q["fp"], !fp.isEmpty { t["utls"] = ["enabled": true, "fingerprint": fp] }
         let o: [String: Any] = [
             "type": "anytls", "tag": p.name,
             "server": p.host, "server_port": p.port,
@@ -288,11 +325,15 @@ enum ShareLinkParser {
         return t
     }
 
+    /// `security=reality` 的 TLS：pbk/sid + sni/alpn/fp（缺 fp 由 `UTLS.sanitize` 补默认）。
+    nonisolated private static func realityTLS(_ q: [String: String]) -> [String: Any] {
+        var t = tls(sni: q["sni"] ?? "", alpn: q["alpn"] ?? "", insecure: false, fingerprint: q["fp"])
+        t["reality"] = ["enabled": true, "public_key": q["pbk"] ?? "", "short_id": q["sid"] ?? ""]
+        return t
+    }
+
     nonisolated private static func node(name: String, type: String, server: String, port: Int, outbound: [String: Any]) -> ProxyNode? {
-        guard let data = try? JSONSerialization.data(withJSONObject: outbound, options: [.sortedKeys]),
-              let json = String(data: data, encoding: .utf8) else { return nil }
-        let display = name.isEmpty ? "\(server):\(port)" : name
-        return ProxyNode(name: display, type: type, server: server, port: port, outboundJSON: json)
+        ProxyNode.make(name: name, type: type, server: server, port: port, outbound: outbound)
     }
 
     // MARK: - 小工具
