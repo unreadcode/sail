@@ -4,6 +4,12 @@
 > 写本次更新内容；CI（`.github/workflows/release.yml`）按 tag 自动提取对应小节注入 GitHub Release，
 > App「设置 › 关于」在检测到新版本时展示这段内容。版本号与 `MARKETING_VERSION` 保持一致。
 
+## 1.1.27
+
+- 修复部分订阅导入后内核无法启动：VLESS Reality 节点未写指纹（`client-fingerprint` / `fp`），或指纹写成 `none`、大写等不受支持的值时，sing-box 会拒绝整份配置导致无法联网。现在 Reality 节点缺指纹时默认使用 chrome，不受支持的指纹自动忽略。
+- 订阅兼容性增强：支持 Clash 顶层 `global-client-fingerprint`；Trojan / AnyTLS 节点支持 Reality；AnyTLS 节点保留空闲会话参数（`idle-session-check-interval` / `idle-session-timeout` / `min-idle-session`）；VMess、AnyTLS 分享链接读取指纹，Trojan 分享链接支持 Reality。
+- 已有订阅需手动更新一次后生效。
+
 ## 1.1.26
 
 - 新增多订阅分流：在「规则」页添加或编辑规则时，去向可选「走订阅：某订阅」，命中的流量改走该订阅（例如指定 IP 段或 GeoIP 走香港订阅，其余仍按当前订阅的规则走代理或直连）。被引用的订阅会在「分组」页显示为一个分组，默认按延迟自动选节点，也可手动切换（不重启内核）。
