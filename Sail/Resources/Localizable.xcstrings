@@ -879,8 +879,52 @@
         }
       }
     },
+    "cache_file.path 已改写为工作目录内 cache.db" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "cache_file.path rewritten to cache.db in the working directory"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "cache_file.path 已改写为工作目录内 cache.db"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "cache_file.path 已改寫為工作目錄內 cache.db"
+          }
+        }
+      }
+    },
     "clash-verge/v2.5.0" : {
       "shouldTranslate" : false
+    },
+    "clash_api.external_ui 已改写为工作目录内 ui" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "clash_api.external_ui rewritten to ui in the working directory"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "clash_api.external_ui 已改写为工作目录内 ui"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "clash_api.external_ui 已改寫為工作目錄內 ui"
+          }
+        }
+      }
     },
     "example.com, internal.example.com" : {
       "shouldTranslate" : false
@@ -907,6 +951,50 @@
         }
       }
     },
+    "helper 不支持该命令（版本过旧？）" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Helper does not support this command (outdated version?)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "helper 不支持该命令（版本过旧？）"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "helper 不支持該命令（版本過舊？）"
+          }
+        }
+      }
+    },
+    "helper 启动内核失败" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Helper failed to start the core"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "helper 启动内核失败"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "helper 啓動內核失敗"
+          }
+        }
+      }
+    },
     "helper 启动失败" : {
       "localizations" : {
         "en" : {
@@ -925,6 +1013,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "helper 啓動失敗"
+          }
+        }
+      }
+    },
+    "helper 请求格式错误" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Malformed helper request"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "helper 请求格式错误"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "helper 請求格式錯誤"
           }
         }
       }
@@ -1833,6 +1943,28 @@
         }
       }
     },
+    "内核二进制非 root 所有，拒绝" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Core binary is not owned by root; refused"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内核二进制非 root 所有，拒绝"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "內核二進制非 root 所有，拒絕"
+          }
+        }
+      }
+    },
     "内核占用" : {
       "localizations" : {
         "en" : {
@@ -1939,6 +2071,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "內核未加載任何路由規則"
+          }
+        }
+      }
+    },
+    "内核未安装到特权目录" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Core is not installed in the privileged directory"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内核未安装到特权目录"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "內核未安裝到特權目錄"
           }
         }
       }
@@ -2159,6 +2313,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "寫臨時配置失敗"
+          }
+        }
+      }
+    },
+    "写配置失败" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to write config"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "写配置失败"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "寫配置失敗"
           }
         }
       }
@@ -2933,6 +3109,28 @@
         }
       }
     },
+    "启动内核进程失败（%@）" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to spawn the core process (%@)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启动内核进程失败（%@）"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "啓動內核進程失敗（%@）"
+          }
+        }
+      }
+    },
     "启动失败：%@" : {
       "localizations" : {
         "en" : {
@@ -3681,6 +3879,28 @@
         }
       }
     },
+    "已忽略 log.output（TUN 模式内核日志固定写入 kernel.log）" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ignored log.output (in TUN mode core logs always go to kernel.log)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已忽略 log.output（TUN 模式内核日志固定写入 kernel.log）"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已忽略 log.output（TUN 模式內核日誌固定寫入 kernel.log）"
+          }
+        }
+      }
+    },
     "已接管全局流量" : {
       "localizations" : {
         "en" : {
@@ -3985,6 +4205,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "延遲檢測間隔"
+          }
+        }
+      }
+    },
+    "建管道失败" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to create pipe"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "建管道失败"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "建管道失敗"
           }
         }
       }
@@ -8169,6 +8411,28 @@
         }
       }
     },
+    "设置日志管道 CLOEXEC 失败" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to set CLOEXEC on the log pipe"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置日志管道 CLOEXEC 失败"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "設置日誌管道 CLOEXEC 失敗"
+          }
+        }
+      }
+    },
     "该订阅暂无可用节点" : {
       "localizations" : {
         "en" : {
@@ -8697,6 +8961,138 @@
         }
       }
     },
+    "配置不是合法的 JSON 对象" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Config is not a valid JSON object"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置不是合法的 JSON 对象"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置不是合法的 JSON 對象"
+          }
+        }
+      }
+    },
+    "配置为空" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Config is empty"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置为空"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置為空"
+          }
+        }
+      }
+    },
+    "配置含 TUN（root）模式下不允许的 %@ 段，已拒绝" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Config contains section %@, which is not allowed in TUN (root) mode; rejected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置含 TUN（root）模式下不允许的 %@ 段，已拒绝"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置含 TUN（root）模式下不允許的 %@ 段，已拒絕"
+          }
+        }
+      }
+    },
+    "配置含 TUN（root）模式下不允许的 %@ 类型 %@，已拒绝" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Config contains %@ type %@, which is not allowed in TUN (root) mode; rejected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置含 TUN（root）模式下不允许的 %@ 类型 %@，已拒绝"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置含 TUN（root）模式下不允許的 %@ 類型 %@，已拒絕"
+          }
+        }
+      }
+    },
+    "配置含 TUN（root）模式下不允许的字段 %@，已拒绝" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Config contains field %@, which is not allowed in TUN (root) mode; rejected"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置含 TUN（root）模式下不允许的字段 %@，已拒绝"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置含 TUN（root）模式下不允許的字段 %@，已拒絕"
+          }
+        }
+      }
+    },
+    "配置序列化失败" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to serialize config"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置序列化失败"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置序列化失敗"
+          }
+        }
+      }
+    },
     "配置无变化，跳过重启" : {
       "localizations" : {
         "en" : {
@@ -8715,6 +9111,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "配置無變化，跳過重啓"
+          }
+        }
+      }
+    },
+    "配置无效" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid config"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置无效"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置無效"
           }
         }
       }

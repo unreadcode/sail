@@ -537,8 +537,9 @@ final class KernelRunner {
                 let data = (try? fh.readToEnd()) ?? Data()
                 offset = size
                 guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { continue }
-                let lines = text.split(whereSeparator: \.isNewline).map(String.init)
+                let lines = text.split(whereSeparator: \.isNewline).map { HelperMessages.localizeLogLine(String($0)) }
                 if !lines.isEmpty { self.appendLogs(lines) }
+
             }
         }
     }

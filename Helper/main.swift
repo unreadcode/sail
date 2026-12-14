@@ -233,7 +233,10 @@ func sanitizeConfig(_ json: String) -> (String?, [String], String?) {
     return (String(decoding: out, as: UTF8.self), notes, nil)
 }
 
+// 注意：start 失败回传的 error 文案与上面 notes 文案由 app 侧 `Sail/Core/HelperMessages.swift` 按原文映射本地化，
+// 改这里的文案时须同步那边（否则英文界面会原样显示中文）。
 func startSingBox(_ rawConfig: String) -> (Bool, String) {
+
     let (cleaned, notes, err) = sanitizeConfig(rawConfig)
     guard let configJSON = cleaned else { return (false, err ?? "配置无效") }
     // 可信二进制必须存在且属主为 root —— 杜绝「用户换二进制再骗授权」

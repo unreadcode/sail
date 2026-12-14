@@ -28,7 +28,8 @@ enum SailHelperClient {
     static func startKernel(config: String) async -> (Bool, String?) {
         guard let r = await request(["cmd": "start", "config": config]) else { return (false, String(localized: "无法连接 helper")) }
         if r["ok"] as? Bool == true { return (true, nil) }
-        return (false, r["error"] as? String ?? String(localized: "未知错误"))
+        return (false, (r["error"] as? String).map(HelperMessages.localize) ?? String(localized: "未知错误"))
+
     }
 
     static func stopKernel() async -> Bool {
