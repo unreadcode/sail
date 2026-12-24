@@ -21,12 +21,46 @@ struct ProxyNode: Codable, Identifiable, Equatable {
     /// 由 sing-box 出站字典构造节点（序列化为稳定 JSON 字符串）。
     nonisolated static func make(name: String, type: String, server: String, port: Int, outbound: [String: Any]) -> ProxyNode? {
         var outbound = outbound
-        UTLS.sanitize(&outbound)
+        NodeRepair.apply(&outbound)
+        // 端口越界的节点也留下：由启动前校验换成占位。丢掉它会让以它为前置的节点悄悄直连
         guard !server.isEmpty, port > 0,
               let data = try? JSONSerialization.data(withJSONObject: outbound, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else { return nil }
         let display = name.isEmpty ? "\(server):\(port)" : name
         return ProxyNode(name: display, type: type, server: server, port: port, outboundJSON: json)
+    }
+
+    /// 解码出站配置供组装用。再过一遍修正，让旧版本存下的节点不必等订阅刷新也能受益。
+    nonisolated var outbound: [String: Any]? {
+        guard let data = outboundJSON.data(using: .utf8),
+              var ob = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        NodeRepair.apply(&ob)
+        return ob
+    }
+}
+
+/// 把各家客户端通行、但 sing-box 不认的写法改成等价写法。sing-box 遇到一个不认识的值就拒绝整份配置，
+/// 一个节点会拖垮全部。这里**只做含义不变的改写**，不维护「支持列表」（换内核就过时）；
+/// 改写不了的坏节点由启动前的 `sing-box check` 找出并换成占位（见 KernelRunner.checkedConfig）。
+enum NodeRepair {
+    nonisolated static func apply(_ o: inout [String: Any]) {
+        switch (o["type"] as? String)?.lowercased() {
+        case "shadowsocks":
+            if let m = (o["method"] as? String)?.lowercased() {
+                // 同一算法的两种叫法，sing-box 只认带 ietf 的
+                let alias = ["chacha20-poly1305": "chacha20-ietf-poly1305", "xchacha20-poly1305": "xchacha20-ietf-poly1305"]
+                o["method"] = alias[m] ?? m
+            }
+        case "vmess":
+            if let s = o["security"] as? String { o["security"] = s.lowercased() }
+        case "vless":
+            // -udp443 只是客户端侧「不拦 UDP 443」的变体，线上协议相同
+            if o["flow"] as? String == "xtls-rprx-vision-udp443" { o["flow"] = "xtls-rprx-vision" }
+        case "hysteria2":
+            if let t = (o["obfs"] as? [String: Any])?["type"] as? String, t.isEmpty || t.lowercased() == "none" { o["obfs"] = nil }
+        default: break
+        }
+        UTLS.sanitize(&o)
     }
 }
 
@@ -109,7 +143,8 @@ enum ShareLinkParser {
         var method = "", password = "", host = "", port = 0
         if let at = rest.lastIndex(of: "@") {
             // SIP002：ss://base64(method:password)@host:port
-            let userInfo = String(rest[..<at])
+            // 明文形式（SS-2022 必用）按 SIP002 会百分号编码；base64 形式的 `=` 也可能写成 %3D
+            let userInfo = percentDecoded(String(rest[..<at]))
             let hostPort = String(rest[rest.index(after: at)...])
             let decoded = decodeBase64(userInfo) ?? userInfo
             guard let colon = decoded.firstIndex(of: ":") else { return nil }
@@ -226,7 +261,7 @@ enum ShareLinkParser {
         var o: [String: Any] = [
             "type": "hysteria2", "tag": p.name,
             "server": p.host, "server_port": p.port,
-            "password": p.user.removingPercentEncoding ?? p.user,
+            "password": p.user,
             "tls": t,
         ]
         if let obfs = q["obfs"], !obfs.isEmpty {
@@ -243,7 +278,7 @@ enum ShareLinkParser {
         // user 形如 uuid:password
         let creds = p.user.split(separator: ":", maxSplits: 1).map(String.init)
         let uuid = creds.first ?? ""
-        let password = (creds.count > 1 ? creds[1] : "").removingPercentEncoding ?? (creds.count > 1 ? creds[1] : "")
+        let password = creds.count > 1 ? creds[1] : ""
         guard !uuid.isEmpty else { return nil }
         var t: [String: Any] = ["enabled": true]
         let sni = q["sni"] ?? q["peer"] ?? ""
@@ -274,7 +309,7 @@ enum ShareLinkParser {
         let o: [String: Any] = [
             "type": "anytls", "tag": p.name,
             "server": p.host, "server_port": p.port,
-            "password": p.user.removingPercentEncoding ?? p.user,
+            "password": p.user,
             "tls": t,
         ]
         return node(name: p.name, type: "anytls", server: p.host, port: p.port, outbound: o)
@@ -282,7 +317,7 @@ enum ShareLinkParser {
 
     // MARK: - 通用构件
 
-    /// 解析 `scheme user@host:port?query#name` 形式
+    /// 解析 `scheme user@host:port?query#name` 形式。返回的 user 已做百分号解码，调用方不要再解一次。
     nonisolated private static func parseUserHostQuery(_ link: String, scheme: String) -> (user: String, host: String, port: Int, query: [String: String], name: String)? {
         var rest = String(link.dropFirst(scheme.count))
         let name = popFragment(&rest)
@@ -292,7 +327,7 @@ enum ShareLinkParser {
             rest = String(rest[..<qi])
         }
         guard let at = rest.lastIndex(of: "@") else { return nil }
-        let user = String(rest[..<at])
+        let user = percentDecoded(String(rest[..<at]))
         guard let hp = splitHostPort(String(rest[rest.index(after: at)...])) else { return nil }
         return (user, hp.0, hp.1, query, name)
     }
@@ -337,6 +372,9 @@ enum ShareLinkParser {
     }
 
     // MARK: - 小工具
+
+    /// 百分号解码；含裸 `%` 等无法解码的内容时原样返回。
+    nonisolated private static func percentDecoded(_ s: String) -> String { s.removingPercentEncoding ?? s }
 
     nonisolated private static func popFragment(_ s: inout String) -> String {
         guard let h = s.firstIndex(of: "#") else { return "" }

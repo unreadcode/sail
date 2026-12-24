@@ -220,8 +220,15 @@ final class RuleStore {
             case .ruleSetURL:
                 guard let tag = Self.ruleSetTag(v) else { continue }
                 dict = ["rule_set": [tag]]
-            default:
-                dict = [r.match.singBoxKey: [v]]
+            case .ipCIDR:
+                // 一个非法网段会让整份配置起不来：逐项规整，丢掉不合法的
+                let cidrs = CIDR.items(in: v).compactMap(CIDR.normalized)
+                guard !cidrs.isEmpty else { continue }
+                dict = ["ip_cidr": cidrs]
+            case .domain, .domainSuffix, .domainKeyword:
+                let values = Self.splitList(v)
+                guard !values.isEmpty else { continue }
+                dict = [r.match.singBoxKey: values]
             }
             if applyAction {
                 if let sid = r.subscriptionID {
@@ -251,6 +258,61 @@ final class RuleStore {
     /// 启用的「走订阅」规则引用到的订阅 ID（组装配置时需额外加载这些订阅的节点）。
     var referencedSubscriptionIDs: Set<UUID> {
         Set(rules.filter { $0.enabled }.compactMap(\.subscriptionID))
+    }
+
+    /// 保存前校验规则内容，返回给用户看的错误；nil = 可用。INLINE 交给内核判断（字段、正则语法等只有它说了算）。
+    static func validationError(match: RuleMatch, value: String) async -> String? {
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch match {
+        case .ipCIDR:
+            let bad = CIDR.invalidItems(in: v)
+            return bad.isEmpty ? nil : String(localized: "无效的 IP / 网段：\(bad.prefix(3).joined(separator: ", "))")
+        case .geosite, .geoip:
+            return isValidGeoCode(v.lowercased()) ? nil : String(localized: "分类名只能包含字母、数字和 -")
+        case .port:
+            let bad = splitList(v).filter { let (p, r) = parsePorts($0); return p.isEmpty && r.isEmpty }
+            return bad.isEmpty ? nil : String(localized: "端口格式无效：\(bad.prefix(3).joined(separator: ", "))")
+        case .ruleSetURL:
+            return normalizedURL(v) != nil ? nil : String(localized: "规则集 URL 需为 http(s) 地址")
+        case .inline:
+            guard let d = v.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return String(localized: "JSON 语法错误") }
+            guard case .failed(let reason) = await ConfigCheck.run(inlineProbeConfig(obj)) else { return nil }
+            return String(localized: "内核不接受这条规则：\(reason)")
+        case .domain, .domainSuffix, .domainKeyword, .processName, .proto:
+            return nil
+        }
+    }
+
+    /// 规则（含 logical 子规则）引用的规则集、出站、DNS 服务器 tag。
+    static func references(in rule: [String: Any]) -> (ruleSets: Set<String>, outbounds: Set<String>, servers: Set<String>) {
+        var sets = Set<String>(), outs = Set<String>(), servers = Set<String>()
+        func strings(_ v: Any?) -> [String] { (v as? String).map { [$0] } ?? (v as? [String]) ?? [] }
+        func walk(_ r: [String: Any]) {
+            sets.formUnion(strings(r["rule_set"]))
+            outs.formUnion(strings(r["outbound"]))
+            servers.formUnion(strings(r["server"]))
+            for sub in r["rules"] as? [[String: Any]] ?? [] { walk(sub) }
+        }
+        walk(rule)
+        return (sets, outs, servers)
+    }
+
+    /// 只含这一条规则的最小配置。规则引用的出站 / 规则集 / DNS 服务器补成占位定义：它们在真实配置里由别处提供，
+    /// 这里只查规则本身写得对不对。引用的名字当时是否真的存在随订阅而变，由启动前校验把关（KernelRunner.checkedConfig）。
+    static func inlineProbeConfig(_ rule: [String: Any]) -> [String: Any] {
+        var rule = rule
+        if rule["outbound"] == nil, rule["action"] == nil { rule["outbound"] = SpecialOutbound.direct }
+        var (sets, outs, servers) = references(in: rule)
+        outs.insert(SpecialOutbound.direct)
+        var config: [String: Any] = [
+            "outbounds": outs.sorted().map { ["type": "direct", "tag": $0] },
+            "route": ["rules": [rule],
+                      "rule_set": sets.sorted().map { ["type": "inline", "tag": $0, "rules": [["domain": ["example.com"]]]] as [String: Any] }]
+                as [String: Any],
+        ]
+        if !servers.isEmpty { config["dns"] = ["servers": servers.sorted().map { ["type": "local", "tag": $0] }] }
+        return config
     }
 
     /// geo 分类码合法字符：小写字母 / 数字 / 连字符（如 cn、google、category-ads-all）。

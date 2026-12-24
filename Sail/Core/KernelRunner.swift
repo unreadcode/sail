@@ -32,6 +32,10 @@ final class KernelRunner {
     private var lastAppliedConfig: String?   // 最近一次启动所用配置（归一化 JSON）；用于「无变化跳过重启」
     private var startFailed = false          // 上次启动失败 / 连崩后已放弃自动重启：用户改了配置就该再试一次
     private var activeMixedPort = SettingsStore.defaultPort   // 当前内核实际监听的 mixed 端口（设置里的可能刚改、尚未重启生效）
+    /// 内核不接受的节点：outboundJSON → 原因。启动前校验时发现，本次运行期间以占位代替；订阅刷新后内容变了自然重新尝试。
+    private(set) var rejectedNodes: [String: String] = [:]
+    /// 内核不接受的路由 / DNS 规则（归一化 JSON），不放进配置。每次启动重新判定：规则能否成立取决于当时有哪些组、规则集。
+    private var skippedRules: Set<String> = []
     private var systemProxyTask: Task<Void, Never>?   // 串行化系统代理的接管 / 撤下
     private var systemProxyApplied = false            // 本会话是否向系统写过代理且尚未撤下（退出收尾据此兜底）
     private let maxLogLines = 2000
@@ -179,9 +183,10 @@ final class KernelRunner {
             // 整个启动只生成这一份配置，启动用它、事后比对也用它。启动期间设置又变了的话，
             // 排在后面的 restartIfConfigChanged 才能比出差异并补一次重启（重新生成来当基线会把差异掩盖掉）。
             // TUN 入站按上面定下的 useHelper 走：等待期间切了 TUN 也不能让用户态内核带上 tun 入站（无 root 必崩）。
-            let config = makeConfig(tun: useHelper)
+            // 顺带过一遍内核校验：隔离坏节点和坏规则，其它问题直接报出原因，不必等内核反复崩溃。
+            let (config, port) = try await checkedConfig(tun: useHelper)
+            guard runState == .starting else { return }
             lastAppliedConfig = Self.normalized(config)
-            let port = SettingsStore.shared.mixedPort
             if useHelper {
                 // helper 模式：配置交给 root helper 起 sing-box（TUN 需要 root，本进程不持有内核进程）
                 let data = try JSONSerialization.data(withJSONObject: config)
@@ -277,6 +282,122 @@ final class KernelRunner {
         }
         systemProxyTask = task
         return task
+    }
+
+    /// 生成配置并用 `sing-box check` 校验。坏节点换成占位、坏规则去掉后重来；别处的问题抛出内核给的原因。
+    /// 校验本身跑不了则照常启动，不因校验工具的问题拦人。
+    private func checkedConfig(tun: Bool) async throws -> (config: [String: Any], port: Int) {
+        skippedRules = []
+        var skippedCount = 0
+        var retries = 0   // 防御：节点扫描 / 规则集修复正常各一两轮就收敛
+        while true {
+            // 前置代理坏了：其余节点都经过它，全部会失败，直接说明原因
+            let store = SubscriptionStore.shared
+            if let dialer = store.dialerNode(for: store.selectedSubscription), let reason = rejectedNodes[dialer.outboundJSON],
+               SettingsStore.shared.routeMode != .direct {
+                throw KernelError.message(String(localized: "前置节点「\(dialer.label)」不受内核支持：\(reason)"))
+            }
+            let config = makeConfig(tun: tun)
+            let port = SettingsStore.shared.mixedPort
+            let outcome = await ConfigCheck.run(config)
+            var problem = Self.undefinedRuleSet(in: config)   // check 不查这一项，真正启动时才 FATAL
+            if case .failed(let reason) = outcome {
+                if let i = ConfigCheck.routeRuleIndex(in: reason) {
+                    problem = ("route", i, reason)
+                } else if let i = ConfigCheck.dnsRuleIndex(in: reason) {
+                    problem = ("dns", i, reason)
+                } else if retries < 20, Self.repairRuleSet(in: config, reason: reason) {
+                    retries += 1
+                    continue
+                } else if retries < 20, await scanNodes(in: config, tun: tun) {
+                    retries += 1
+                    continue
+                } else if !(tun && Self.isPermissionError(reason)) {
+                    // TUN 内核以 root 运行，能读到当前用户读不了的文件（Mixin 引用的证书等），那类失败不作数
+                    throw KernelError.message(String(localized: "配置校验失败：\(reason)"))
+                }
+            }
+            guard let (section, index, reason) = problem else {
+                try reportRejectedNodes()
+                if skippedCount > 0 {
+                    errorMessage = String(localized: "已跳过 \(skippedCount) 条内核不接受的规则，详见日志")
+                }
+                return (config, port)
+            }
+            guard skippedCount < 200, let rules = (config[section] as? [String: Any])?["rules"] as? [[String: Any]],
+                  rules.indices.contains(index), let key = Self.normalized(rules[index]),
+                  skippedRules.insert(key).inserted else {   // 已经跳过却仍在 → 来自 Mixin，去不掉
+                throw KernelError.message(String(localized: "配置校验失败：\(reason)"))
+            }
+            skippedCount += 1
+            appendLogs([String(localized: "[启动] ⚠️ 已跳过内核不接受的规则 \(String(key.prefix(200)))：\(reason)")])
+        }
+    }
+
+    nonisolated private static func isPermissionError(_ reason: String) -> Bool {
+        reason.localizedCaseInsensitiveContains("permission denied")
+    }
+
+    /// 旧版本下载的订阅规则集文件可能含非法网段，内核会因此拒绝整份配置：就地清洗。文件有改动 → true。
+    private static func repairRuleSet(in config: [String: Any], reason: String) -> Bool {
+        guard let i = ConfigCheck.ruleSetIndex(in: reason),
+              let sets = (config["route"] as? [String: Any])?["rule_set"] as? [[String: Any]], sets.indices.contains(i),
+              sets[i]["format"] as? String == "source", let path = sets[i]["path"] as? String,
+              path.hasPrefix(KernelPaths.supportDir.path + "/subrules/") else { return false }   // 只动自己生成的文件
+        return ClashRuleImport.repairSource(URL(fileURLWithPath: path))
+    }
+
+    /// 找出第一条引用了未定义规则集的规则。
+    private static func undefinedRuleSet(in config: [String: Any]) -> (section: String, index: Int, reason: String)? {
+        let route = config["route"] as? [String: Any]
+        let defined = Set((route?["rule_set"] as? [[String: Any]] ?? []).compactMap { $0["tag"] as? String })
+        for section in ["route", "dns"] {
+            let rules = (config[section] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
+            for (i, rule) in rules.enumerated() {
+                if let missing = RuleStore.references(in: rule).ruleSets.subtracting(defined).sorted().first {
+                    return (section, i, "rule-set not found: \(missing)")
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 把配置里的节点出站单独过一遍内核，不接受的记入 rejectedNodes。其中有节点 → true（该重新生成配置）。
+    private func scanNodes(in config: [String: Any], tun: Bool) async -> Bool {
+        let outs = (config["outbounds"] as? [[String: Any]] ?? []).filter { $0["server"] != nil }
+        let bad = await ConfigCheck.badOutbounds(outs).filter { !(tun && Self.isPermissionError($0.value)) }
+        return rejectNodes(bad.map { (outs[$0.key], $0.value) })
+    }
+
+    /// 把与这些出站内容相同的节点记为不可用。一个都对不上（如出站来自 Mixin）→ false。
+    /// 已被别处记过的也算对上：启动与测速会同时发现同一个坏节点，后到的一方同样要重新生成配置。
+    func rejectNodes(_ bad: [(outbound: [String: Any], reason: String)]) -> Bool {
+        guard !bad.isEmpty else { return false }
+        var matched = false
+        let byServer = Dictionary(grouping: bad) { $0.outbound["server"] as? String ?? "" }
+        for node in SubscriptionStore.shared.allNodes {
+            guard let candidates = byServer[node.server], let ob = node.outbound,
+                  let hit = candidates.first(where: { ProxyTopology.sameOutbound(ob, $0.outbound) }) else { continue }
+            rejectedNodes[node.outboundJSON] = hit.reason
+            matched = true
+        }
+        return matched
+    }
+
+    /// 每次启动都把用到的订阅里不可用的节点写进日志；当前订阅一个能用的都不剩就报错。
+    private func reportRejectedNodes() throws {
+        let store = SubscriptionStore.shared
+        let nodes = store.selectedSubscription?.nodes ?? []
+        let extras = store.ruleTargetSubscriptions(excluding: store.selectedSubscription?.id)
+        let bad = (nodes + extras.flatMap(\.nodes)).filter { rejectedNodes[$0.outboundJSON] != nil }
+        guard !bad.isEmpty else { return }
+        appendLogs(bad.prefix(20).map {
+            String(localized: "[启动] ⚠️ 节点「\($0.label)」不受内核支持，经过它的连接会失败：\(rejectedNodes[$0.outboundJSON] ?? "")")
+        })
+        if bad.count > 20 { appendLogs([String(localized: "[启动] ⚠️ 不受内核支持的节点共 \(bad.count) 个，其余从略")]) }
+        if !nodes.isEmpty, nodes.allSatisfy({ rejectedNodes[$0.outboundJSON] != nil }), SettingsStore.shared.routeMode != .direct {
+            throw KernelError.message(String(localized: "当前订阅的节点都不受内核支持，原因见日志"))
+        }
     }
 
     /// 确保 TUN 特权 helper 可用（必要时弹管理员授权），返回能否以 TUN 启动。
@@ -699,6 +820,7 @@ final class KernelRunner {
             dialer: SubscriptionStore.shared.dialerNode(for: subscription),
             extras: SubscriptionStore.shared.ruleTargetSubscriptions(excluding: subscription?.id),
             currentSubscriptionID: subscription?.id,
+            rejected: Set(rejectedNodes.keys),
             healthCheckURL: settings.latencyTestURL)
         var outbounds = topo.outbounds
         outbounds.append(["type": "direct", "tag": "direct"])
@@ -784,8 +906,8 @@ final class KernelRunner {
                 "stack": t.stack,
                 "mtu": t.mtu,
             ]
-            if !t.interfaceName.isEmpty { tunIn["interface_name"] = t.interfaceName }
-            let cidrs = t.excludeCIDR.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            if TUNConfig.isValidInterfaceName(t.interfaceName) { tunIn["interface_name"] = t.interfaceName }
+            let cidrs = t.excludeCIDR.compactMap(CIDR.normalized)   // 内核只认带前缀的写法，旧设置里可能存有裸 IP
             if !cidrs.isEmpty { tunIn["route_exclude_address"] = cidrs }
             // sing-box 1.14 起 auto_route 时 dns_mode 默认 hijack：自动把 TUN 设为网卡 DNS 并劫持其 53 端口。
             // 用户关闭「DNS 劫持」时须显式 disabled，否则开关失效（DNS 仍被内核接管）。开启时沿用默认 hijack，
@@ -914,6 +1036,14 @@ final class KernelRunner {
         config["route"] = route
 
         // 最后一步：用户 Mixin 深合并覆盖（启用时）。放在最后，可覆盖以上任意生成字段。
+        // 启动校验时判定内核不接受的规则（见 checkedConfig）
+        if !skippedRules.isEmpty {
+            for section in ["route", "dns"] {
+                guard var part = config[section] as? [String: Any], let rules = part["rules"] as? [[String: Any]] else { continue }
+                part["rules"] = rules.filter { rule in Self.normalized(rule).map { !skippedRules.contains($0) } ?? true }
+                config[section] = part
+            }
+        }
         return applyMixin ? MixinStore.shared.apply(to: config) : config
     }
 
@@ -933,24 +1063,12 @@ final class KernelRunner {
         if let overlay = MixinStore.parseObject(mixinText) {
             cfg = MixinStore.deepMerge(cfg, overlay, overlayWins: MixinStore.shared.priority == .mixinWins)
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted]) else {
-            return String(localized: "生成配置失败")
-        }
+        guard JSONSerialization.isValidJSONObject(cfg) else { return String(localized: "生成配置失败") }
         guard FileManager.default.fileExists(atPath: KernelPaths.binary.path) else { return String(localized: "未安装内核，无法校验") }
-        return await Task.detached {
-            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("sail-check-\(UUID().uuidString).json")
-            defer { try? FileManager.default.removeItem(at: tmp) }
-            guard (try? data.write(to: tmp)) != nil else { return String(localized: "写临时配置失败") }
-            let p = Process()
-            p.executableURL = KernelPaths.binary
-            p.arguments = ["check", "-c", tmp.path]
-            let errPipe = Pipe(); p.standardError = errPipe; p.standardOutput = Pipe()
-            do { try p.run() } catch { return String(localized: "无法运行内核校验") }
-            p.waitUntilExit()
-            if p.terminationStatus == 0 { return nil }
-            let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? String(localized: "配置校验失败（code \(p.terminationStatus)）") : trimmed
-        }.value
+        switch await ConfigCheck.run(cfg) {
+        case .ok: return nil
+        case .failed(let reason): return reason
+        case .unavailable: return String(localized: "无法运行内核校验")
+        }
     }
 }

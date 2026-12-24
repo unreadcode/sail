@@ -7267,6 +7267,314 @@
         }
       }
     },
+    "配置校验失败：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Config check failed: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置校验失败：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置校驗失敗：%@"
+          }
+        }
+      }
+    },
+    "前置节点「%@」不受内核支持：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Front proxy node “%1$@” is not supported by the core: %2$@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "前置节点「%1$@」不受内核支持：%2$@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "前置節點「%1$@」不受內核支持：%2$@"
+          }
+        }
+      }
+    },
+    "当前订阅的节点都不受内核支持，原因见日志" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "None of the nodes in this subscription are supported by the core; see the log for reasons"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前订阅的节点都不受内核支持，原因见日志"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "當前訂閱的節點都不受內核支持，原因見日誌"
+          }
+        }
+      }
+    },
+    "无效的 IP / 网段：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid IP / CIDR: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无效的 IP / 网段：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無效的 IP / 網段：%@"
+          }
+        }
+      }
+    },
+    "分类名只能包含字母、数字和 -" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Category names may only contain letters, digits and -"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分类名只能包含字母、数字和 -"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分類名只能包含字母、數字和 -"
+          }
+        }
+      }
+    },
+    "端口格式无效：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Invalid port: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "端口格式无效：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "端口格式無效：%@"
+          }
+        }
+      }
+    },
+    "规则集 URL 需为 http(s) 地址" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The rule set URL must be an http(s) address"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "规则集 URL 需为 http(s) 地址"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "規則集 URL 需爲 http(s) 地址"
+          }
+        }
+      }
+    },
+    "内核不接受这条规则：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The core rejected this rule: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内核不接受这条规则：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "內核不接受這條規則：%@"
+          }
+        }
+      }
+    },
+    "内核不支持该正则：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Regex not supported by the core: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内核不支持该正则：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "內核不支持該正則：%@"
+          }
+        }
+      }
+    },
+    "名称需形如 utun5，或留空" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use a name like utun5, or leave it empty"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "名称需形如 utun5，或留空"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "名稱需形如 utun5，或留空"
+          }
+        }
+      }
+    },
+    "[启动] ⚠️ 节点「%@」不受内核支持，经过它的连接会失败：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[Start] ⚠️ Node “%1$@” is not supported by the core; connections through it will be refused: %2$@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[启动] ⚠️ 节点「%1$@」不受内核支持，经过它的连接会失败：%2$@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[啓動] ⚠️ 節點「%1$@」不受內核支持，經過它的連接會失敗：%2$@"
+          }
+        }
+      }
+    },
+    "[启动] ⚠️ 不受内核支持的节点共 %lld 个，其余从略" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[Start] ⚠️ %lld unsupported nodes in total; the rest are omitted"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[启动] ⚠️ 不受内核支持的节点共 %lld 个，其余从略"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[啓動] ⚠️ 不受內核支持的節點共 %lld 個，其餘從略"
+          }
+        }
+      }
+    },
+    "[启动] ⚠️ 已跳过内核不接受的规则 %@：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[Start] ⚠️ Skipped a rule the core rejected %1$@: %2$@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[启动] ⚠️ 已跳过内核不接受的规则 %1$@：%2$@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[啓動] ⚠️ 已跳過內核不接受的規則 %1$@：%2$@"
+          }
+        }
+      }
+    },
+    "已跳过 %lld 条内核不接受的规则，详见日志" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skipped %lld rule(s) the core rejected; see the log"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已跳过 %lld 条内核不接受的规则，详见日志"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已跳過 %lld 條內核不接受的規則，詳見日誌"
+          }
+        }
+      }
+    },
     "端口需为 1-65535 的数字" : {
       "localizations" : {
         "en" : {

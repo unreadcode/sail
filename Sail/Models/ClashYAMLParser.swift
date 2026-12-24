@@ -436,7 +436,8 @@ enum ClashYAMLParser {
         case "null", "~": return ""
         default: break
         }
-        if let i = Int(v) { return i }
+        // 只有能原样还原的才当整数：`short-id: 01234567`、`password: 007` 转成 Int 会丢掉前导零
+        if let i = Int(v), String(i) == v { return i }
         return v
     }
 

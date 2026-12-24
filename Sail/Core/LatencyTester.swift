@@ -61,9 +61,19 @@ final class LatencyTester {
         // 链式节点（detour 指向前置节点）会把前置一并补进临时实例（tag d{k}），测的是整条链。
         let store = SubscriptionStore.shared
         let pool = store.selectedSubscription?.nodes ?? []
-        var outbounds = ProxyTopology.standaloneOutbounds(nodes, pool: pool,
-                                                          dialer: store.dialerNode(for: store.selectedSubscription))
-        outbounds.append(["type": "direct", "tag": "direct"])
+        let dialer = store.dialerNode(for: store.selectedSubscription)
+        // 一个内核不认的节点会让整个临时实例起不来、全部误报超时 → 先校验，坏节点换成占位（测出来就是超时）
+        func build() -> [[String: Any]] {
+            ProxyTopology.standaloneOutbounds(nodes, pool: pool, dialer: dialer,
+                                              rejected: Set(KernelRunner.shared.rejectedNodes.keys))
+                + [["type": "direct", "tag": "direct"]]
+        }
+        var outbounds = build()
+        if case .failed = await ConfigCheck.run(["outbounds": outbounds]) {
+            let bad = await ConfigCheck.badOutbounds(outbounds)
+            guard KernelRunner.shared.rejectNodes(bad.map { (outbounds[$0.key], $0.value) }) else { markTimeout(nodes); return }
+            outbounds = build()
+        }
         // 每次申请一个空闲端口：固定端口会在连续测速（手动+自动）时与上一实例撞，导致 clash_api 起不来 → 全部误报超时。
         let apiPort = ClashAPI.freePort()
         let config: [String: Any] = [

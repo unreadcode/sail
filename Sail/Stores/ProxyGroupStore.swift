@@ -160,6 +160,7 @@ final class ProxyGroupStore {
             dialer: SubscriptionStore.shared.dialerNode(for: sub),
             extras: SubscriptionStore.shared.ruleTargetSubscriptions(excluding: sub.id),
             currentSubscriptionID: sub.id,
+            rejected: Set(KernelRunner.shared.rejectedNodes.keys),
             healthCheckURL: SettingsStore.shared.latencyTestURL)
         return topo
     }
@@ -293,8 +294,7 @@ final class ProxyGroupStore {
     /// 内核未运行时的整组测速：递归展开嵌套组到真实节点，交给 LatencyTester
     /// 冷路径（独立临时 sing-box 实例测、与主内核无关），完成后把延迟聚合写回当前组成员。
     private func testGroupOffline(_ group: Group) async {
-        guard let sub = SubscriptionStore.shared.selectedSubscription, !sub.nodes.isEmpty else { return }
-        let tagToNode = ProxyTopology.tagToNodeMap(sub.nodes)
+        guard let tagToNode = persistedTopology()?.nodeByTag else { return }
         let namesByMember = leafNamesByTopMember(for: group)
         let leafTags = namesByMember.flatMap(\.leaves).uniqued()
         let pairs = leafTags.compactMap { tag -> (tag: String, node: ProxyNode)? in

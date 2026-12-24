@@ -799,6 +799,8 @@ private struct RuleEditSheet: View {
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
     @State private var proxyGroups = ProxyGroupStore.shared
+    @State private var valueError: String?
+    @State private var saveTask: Task<Void, Never>?
 
     private let directDestination = "__builtin_direct__"
     private let rejectDestination = "__builtin_reject__"
@@ -894,6 +896,7 @@ private struct RuleEditSheet: View {
                         .font(.system(size: 12, design: .monospaced))
                         .focused($focused)
                 }
+                FieldError(text: valueError)
                 if let hint = rule.match.hint {
                     Text(hint).font(.system(size: 10.5)).foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -941,16 +944,16 @@ private struct RuleEditSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("保存") {
-                    onSave(rule)
-                    dismiss()
-                }
+                Button("保存") { validateAndSave() }
                 .buttonStyle(.borderedProminent)
-                .disabled(rule.value.trimmingCharacters(in: .whitespaces).isEmpty || (rule.match.isInline && !inlineValid))
+                .disabled(saveTask != nil || rule.value.trimmingCharacters(in: .whitespaces).isEmpty || (rule.match.isInline && !inlineValid))
             }
         }
         .padding(22)
         .frame(width: 440)
+        .onChange(of: rule.value) { valueError = nil }
+        .onChange(of: rule.match) { valueError = nil }
+        .onDisappear { saveTask?.cancel() }
         .onAppear {
             DispatchQueue.main.async { focused = false }
             Task {
@@ -961,6 +964,21 @@ private struct RuleEditSheet: View {
                     proxyGroups.loadPersisted()
                 }
             }
+        }
+    }
+
+    /// 先校验再保存：内核不认的内容存下去会让整份配置起不来（或该规则被静默跳过）。
+    private func validateAndSave() {
+        let candidate = rule
+        saveTask = Task {
+            let error = await RuleStore.validationError(match: candidate.match, value: candidate.value)
+            guard !Task.isCancelled else { return }   // 弹窗已关（点了取消）→ 不能再写入
+            saveTask = nil
+            guard candidate == rule else { return }   // 校验期间又改了内容 → 以新内容为准，等用户再点
+            valueError = error
+            guard error == nil else { return }
+            onSave(candidate)
+            dismiss()
         }
     }
 

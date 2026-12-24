@@ -149,10 +149,40 @@ enum ClashRuleImport {
         let normalized = normalizePrivateGeoIP(
             rules: obj["rules"] as? [[String: Any]] ?? [],
             ruleSet: ruleSet)
-        return (normalized.rules,
+        return (normalized.rules.compactMap(dropInvalidValues),
                 normalized.ruleSet,
                 obj["final"] as? String,
                 obj["groups"] as? [[String: Any]] ?? [])
+    }
+
+    /// 旧版本落盘的规则未校验网段 / 端口：读取时滤掉非法值，整项都非法则丢掉该规则。
+    private nonisolated static func dropInvalidValues(_ rule: [String: Any]) -> [String: Any]? {
+        var r = rule
+        for key in ["ip_cidr", "source_ip_cidr"] {
+            guard let values = r[key] as? [String] else { continue }
+            let valid = values.compactMap(CIDR.normalized)
+            guard !valid.isEmpty else { return nil }
+            r[key] = valid
+        }
+        if let ports = r["port"] as? [Int] {
+            let valid = ports.filter { (1...65535).contains($0) }
+            guard !valid.isEmpty else { return nil }
+            r["port"] = valid
+        }
+        return r
+    }
+
+    /// 清洗转换生成的规则集文件（旧版本写入时未校验网段 / 端口）。确有改动并写回 → true。
+    @discardableResult
+    nonisolated static func repairSource(_ file: URL) -> Bool {
+        guard let data = try? Data(contentsOf: file),
+              var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rules = obj["rules"] as? [[String: Any]] else { return false }
+        let cleaned = rules.compactMap(dropInvalidValues)
+        guard !NSArray(array: cleaned).isEqual(to: rules) else { return false }
+        obj["rules"] = cleaned
+        guard let out = try? JSONSerialization.data(withJSONObject: obj) else { return false }
+        return (try? out.write(to: file, options: .atomic)) != nil
     }
 
     // MARK: 去向注入
@@ -227,8 +257,9 @@ enum ClashRuleImport {
     }
 
     private nonisolated static func restoreCachedSource(_ cacheFile: URL, to file: URL) -> Bool {
-        FileManager.default.fileExists(atPath: cacheFile.path)
-            && copyRuleSet(from: cacheFile, to: file)
+        guard FileManager.default.fileExists(atPath: cacheFile.path), copyRuleSet(from: cacheFile, to: file) else { return false }
+        repairSource(file)   // 缓存可能是旧版本写的
+        return true
     }
 
     private nonisolated static func normalizeLocalRuleSetPaths(_ ruleSet: [[String: Any]], dir: URL) -> [[String: Any]] {
@@ -345,10 +376,11 @@ enum ClashRuleImport {
         case "DOMAIN": m.domain.append(arg)
         case "DOMAIN-SUFFIX": m.domainSuffix.append(arg)
         case "DOMAIN-KEYWORD": m.domainKeyword.append(arg)
-        case "IP-CIDR", "IP-CIDR6": m.ipCidr.append(arg)
+        // 一个非法网段 / 端口会让内核拒绝整份配置：当作不认识的规则丢弃
+        case "IP-CIDR", "IP-CIDR6": if let c = CIDR.normalized(arg) { m.ipCidr.append(c) } else { return false }
         case "PROCESS-NAME": m.process.append(arg)
-        case "SRC-IP-CIDR": m.sourceIPCidr.append(arg)
-        case "DST-PORT": if let p = Int(arg) { m.port.append(p) } else { return false }
+        case "SRC-IP-CIDR": if let c = CIDR.normalized(arg) { m.sourceIPCidr.append(c) } else { return false }
+        case "DST-PORT": if let p = Int(arg), (1...65535).contains(p) { m.port.append(p) } else { return false }
         default: return false
         }
         return true
@@ -385,7 +417,7 @@ enum ClashRuleImport {
                 else if entry.hasPrefix("*.") { m.domainSuffix.append(String(entry.dropFirst(2))) }
                 else { m.domain.append(entry) }
             case "ipcidr":
-                m.ipCidr.append(entry)
+                if let c = CIDR.normalized(entry) { m.ipCidr.append(c) }
             default: // classical：每条是「TYPE,arg[,...]」
                 let p = entry.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
                 if p.count >= 2 { _ = addMatcher(p[0], p[1], into: &m) }

@@ -225,6 +225,7 @@ private struct SingBoxCard: View {
     @State private var portError: String?
     @State private var domainRuleDrafts: [DomainDNSRuleDraft] = []
     @State private var domainRuleErrorsByID: [UUID: String] = [:]
+    @State private var checkingDomainRules = false
     @State private var tunGranted = false
     @State private var tunBusy = false
     @State private var showingTUN = false
@@ -372,6 +373,7 @@ private struct SingBoxCard: View {
                     }
                 }
                 .padding(16)
+                .disabled(checkingDomainRules)   // 校验完会用已保存的内容刷新草稿，期间不让改，免得丢失
                 Divider().padding(.leading, 16)
                 settingRow("GEO 数据", geoDesc) {
                     if geo.updating {
@@ -437,11 +439,24 @@ private struct SingBoxCard: View {
     }
 
     private func commitDomainRules() {
-        guard let rules = validatedDomainRuleDrafts(updateErrorState: true) else { return }
-        // 直接设置已验证的规则，跳过 normalizedDomainDNSRules 的重复验证
-        store.setDomainDNSRulesDirectly(rules)
-        domainRuleDrafts = store.domainDNSRules.map(DomainDNSRuleDraft.init(rule:))
-        domainRuleErrorsByID = [:]
+        guard !checkingDomainRules, let rules = validatedDomainRuleDrafts(updateErrorState: true) else { return }
+        checkingDomainRules = true
+        Task {
+            defer { checkingDomainRules = false }
+            // 用户手写的正则再交给内核确认语法；一条不支持的会让整个内核起不来
+            var errors: [UUID: String] = [:]
+            let allValid = await SettingsStore.kernelRegexError(rules.flatMap(\.regexes)) == nil   // 通常一次就过
+            for rule in rules where !allValid {
+                if let reason = await SettingsStore.kernelRegexError(rule.regexes) {
+                    errors[rule.id] = String(localized: "内核不支持该正则：\(reason)")
+                }
+            }
+            guard errors.isEmpty else { domainRuleErrorsByID = errors; return }
+            // 直接设置已验证的规则，跳过 normalizedDomainDNSRules 的重复验证
+            store.setDomainDNSRulesDirectly(rules)
+            domainRuleDrafts = store.domainDNSRules.map(DomainDNSRuleDraft.init(rule:))
+            domainRuleErrorsByID = [:]
+        }
     }
 
     private func validatedDomainRuleDrafts(updateErrorState: Bool) -> [DomainDNSRule]? {
@@ -533,6 +548,8 @@ struct TUNSettingsSheet: View {
     var onSave: (TUNConfig) -> Void
 
     @State private var excludeText = ""
+    @State private var nameError: String?
+    @State private var excludeError: String?
     @FocusState private var field: Field?
     private enum Field { case mtu, name, exclude }
 
@@ -587,6 +604,11 @@ struct TUNSettingsSheet: View {
                         .font(.system(size: 12, design: .monospaced))
                         .frame(width: 140)
                         .focused($field, equals: .name)
+                        .onChange(of: config.interfaceName) { nameError = nil }
+                }
+                if nameError != nil {
+                    FieldError(text: nameError).frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.horizontal, 16).padding(.bottom, 12)
                 }
                 divider
                 VStack(alignment: .leading, spacing: 6) {
@@ -599,6 +621,8 @@ struct TUNSettingsSheet: View {
                         .padding(4)
                         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: .separatorColor)))
                         .focused($field, equals: .exclude)
+                        .onChange(of: excludeText) { excludeError = nil }
+                    FieldError(text: excludeError)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
@@ -639,32 +663,23 @@ struct TUNSettingsSheet: View {
     private func reset() {
         config = TUNConfig()
         excludeText = ""
+        nameError = nil
+        excludeError = nil
     }
 
     private func save() {
         config.mtu = min(max(config.mtu, 576), 9000)   // 约束在合理区间
-        // 只保留合法的 IP / CIDR：一个非法网段会让内核启动直接失败、陷入重启循环，且错误仅显示「内核异常退出」难定位。
-        config.excludeCIDR = excludeText
-            .split(whereSeparator: { $0 == "\n" || $0 == "," })
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && Self.isValidCIDR($0) }
+        let name = config.interfaceName.trimmingCharacters(in: .whitespaces)
+        // 非法网卡名 / 网段会让 TUN 内核起不来：指出来让用户改，不静默丢弃
+        nameError = name.isEmpty || TUNConfig.isValidInterfaceName(name)
+            ? nil : String(localized: "名称需形如 utun5，或留空")
+        let bad = CIDR.invalidItems(in: excludeText)
+        excludeError = bad.isEmpty ? nil : String(localized: "无效的 IP / 网段：\(bad.prefix(3).joined(separator: ", "))")
+        guard nameError == nil, excludeError == nil else { return }
+        config.interfaceName = name   // 通过后才写回：改它会触发 onChange 清掉错误提示
+        config.excludeCIDR = CIDR.items(in: excludeText).compactMap(CIDR.normalized)
         onSave(config)
         dismiss()
-    }
-
-    /// 校验 IP 或 CIDR（如 192.168.0.0/16、10.0.0.1、fd00::/8）。裸 IP 也接受（按单地址）。
-    private static func isValidCIDR(_ s: String) -> Bool {
-        let parts = s.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-        let ip = String(parts[0])
-        var v4 = in_addr(), v6 = in6_addr()
-        let isV4 = ip.withCString { inet_pton(AF_INET, $0, &v4) } == 1
-        let isV6 = ip.withCString { inet_pton(AF_INET6, $0, &v6) } == 1
-        guard isV4 || isV6 else { return false }
-        if parts.count == 2 {
-            guard let prefix = Int(parts[1]) else { return false }
-            return isV4 ? (0...32).contains(prefix) : (0...128).contains(prefix)
-        }
-        return true
     }
 }
 

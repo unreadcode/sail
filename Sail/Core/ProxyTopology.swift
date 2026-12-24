@@ -12,6 +12,30 @@ enum ProxyTopology {
     nonisolated static let masterTag = "Proxy"
     nonisolated static let autoTag = "Auto"
 
+    /// 内核不接受的节点的占位：保留 tag、拦下一切连接。**不能直接删掉节点**——以它为前置的节点、relay 链会因此少一跳，
+    /// 只剩它和 DIRECT 的组会改走直连，都是悄悄暴露真实 IP；占位则让这些流量明确失败。
+    nonisolated static func placeholder(tag: String) -> [String: Any] { ["type": "block", "tag": tag] }
+    nonisolated static func isPlaceholder(_ o: [String: Any]) -> Bool { o["type"] as? String == "block" }
+    /// block 出站不认 detour 字段；链式各步骤会统一挂 detour，最后在这里去掉。
+    nonisolated private static func clearPlaceholderDetours(_ outs: inout [[String: Any]]) {
+        for i in outs.indices where isPlaceholder(outs[i]) { outs[i]["detour"] = nil }
+    }
+    /// url-test 的候选：去掉占位。去掉后没有可靠的代理了 → 只留占位，让该组明确失败；
+    /// 留着 direct 的话，测速后占位必败、direct 必胜，流量会自动改走直连。
+    nonisolated private static func urlTestMembers(_ members: [String], blocked: Set<String>,
+                                                   isProxy: (String) -> Bool = { $0 != SpecialOutbound.direct }) -> [String] {
+        let usable = members.filter { !blocked.contains($0) }
+        guard usable.count < members.count else { return members }
+        return usable.contains(where: isProxy) ? usable : members.filter(blocked.contains)
+    }
+    /// selector 的默认项：用户选择优先（须在成员内），否则首个；首个是占位时改用下一个可靠的代理，没有就保持占位（明确失败）。
+    nonisolated private static func defaultMember(_ members: [String], override: String?, blocked: Set<String>,
+                                                  isProxy: (String) -> Bool) -> String? {
+        if let override, members.contains(override) { return override }
+        guard let first = members.first, blocked.contains(first) else { return members.first }
+        return members.first { !blocked.contains($0) && isProxy($0) } ?? first
+    }
+
     /// 正则表达式缓存（跨调用复用，避免重复编译相同 filter 模式）
     nonisolated(unsafe) private static var regexCache: [String: NSRegularExpression] = [:]
 
@@ -163,7 +187,9 @@ enum ProxyTopology {
         var groupOutbounds: [[String: Any]]
         /// 节点 tag → 协议类型（离线给成员标协议用）。
         var protoByTag: [String: String]
-        /// 是否有可用节点（hasProxy）。
+        /// 成员 tag → 本订阅节点（离线整组测速用）。
+        var nodeByTag: [String: ProxyNode] = [:]
+        /// 是否有节点（hasProxy）。
         var hasNodes: Bool
         /// 「走订阅」规则用：订阅 ID → 该订阅分组 tag（当前订阅 → 主选择器）。
         var subscriptionTags: [UUID: String] = [:]
@@ -185,6 +211,7 @@ enum ProxyTopology {
     /// - importedFinal: route.json 的 final（机场 MATCH 去向，= 主选择器组）
     /// - overrides: 各组的手动选择（groupName → memberTag），作 selector 的 default
     /// - dialer: 用户设的前置节点（可来自其它订阅）；挂到所有「没有自带前置」的节点上
+    /// - rejected: 内核不接受的节点（outboundJSON），以占位出站代替（见 KernelRunner.rejectedNodes）
     nonisolated static func build(nodes: [ProxyNode],
                                   importedGroups: [[String: Any]],
                                   importedFinal: String?,
@@ -192,13 +219,19 @@ enum ProxyTopology {
                                   dialer: ProxyNode? = nil,
                                   extras: [ExtraSubscription] = [],
                                   currentSubscriptionID: UUID? = nil,
+                                  rejected: Set<String> = [],
                                   healthCheckURL: String = SettingsStore.defaultLatencyTestURL) -> Result {
-        var (nodeOuts, nameToTag) = nodeOutbounds(nodes)
+        // tag 重复会让内核起不来。组彼此重名或叫 `direct` → 只留可用的第一个；节点与组重名 → 节点加序号让位
+        // （成员引用本就是组名优先）。Proxy / Auto 只在要合成默认组时才占用，机场分组下叫这名字的节点保持原 tag。
+        var reserved: Set<String> = [SpecialOutbound.direct]
+        let importedGroups = importedGroups.filter { g in (g["tag"] as? String).map { reserved.insert($0).inserted } ?? false }
+        if importedGroups.isEmpty { reserved.formUnion([masterTag, autoTag]) }
+        let taggedNodes = tagged(nodes, reserved: reserved)
+        var (nodeOuts, nameToTag) = nodeOutbounds(taggedNodes, rejected: rejected)
         let nodeTags = nodeOuts.compactMap { $0["tag"] as? String }
+        let blocked = Set(nodeOuts.filter(isPlaceholder).compactMap { $0["tag"] as? String })
         var protoByTag: [String: String] = [:]
-        for o in nodeOuts {
-            if let t = o["tag"] as? String, let p = (o["type"] as? String)?.lowercased() { protoByTag[t] = p }
-        }
+        for n in taggedNodes { if let p = n.outbound["type"] as? String { protoByTag[n.tag] = p.lowercased() } }
         guard !nodeTags.isEmpty else {
             return Result(outbounds: [], master: "direct", groupOutbounds: [], protoByTag: [:], hasNodes: false)
         }
@@ -208,7 +241,7 @@ enum ProxyTopology {
         var dialerOuts: [[String: Any]] = []
         var dialerTag: String?
         if let dialer {
-            (dialerOuts, dialerTag) = applyDialer(dialer, to: &nodeOuts, usedTags: Set(nodeTags).union(importedGroupNames))
+            (dialerOuts, dialerTag) = applyDialer(dialer, to: &nodeOuts, usedTags: Set(nodeTags).union(importedGroupNames), rejected: rejected)
         }
 
         var groupOuts: [[String: Any]]
@@ -221,8 +254,13 @@ enum ProxyTopology {
                                                             nodeOutboundsByTag: nodeByTag,
                                                             overrides: overrides, healthCheckURL: healthCheckURL)
             if groupOuts.isEmpty {
-                groupOuts = synthesizedGroups(nodeTags: nodeTags, overrides: overrides, healthCheckURL: healthCheckURL)
-                master = masterTag
+                // 机场组全是 relay 或都不可用：补一对默认组，名字避开节点与 relay
+                let relayTags = Set(relayOuts.compactMap { $0["tag"] as? String })
+                var used = relayTags.union(nodeTags).union(dialerOuts.compactMap { $0["tag"] as? String })
+                let proxyName = uniqueTag(masterTag, used: &used), autoName = uniqueTag(autoTag, used: &used)
+                groupOuts = synthesizedGroups(nodeTags: nodeTags, overrides: overrides, healthCheckURL: healthCheckURL,
+                                              blocked: blocked, master: proxyName, auto: autoName)
+                master = importedFinal.flatMap { relayTags.contains($0) ? $0 : nil } ?? proxyName
             } else {
                 // master 必须指向实际存在的组：优先用 importedFinal（若存在），否则用第一个实际输出的组。
                 // relay 链也算（MATCH 可直接指向 relay 组）。
@@ -232,7 +270,7 @@ enum ProxyTopology {
                     ?? masterTag
             }
         } else {
-            groupOuts = synthesizedGroups(nodeTags: nodeTags, overrides: overrides, healthCheckURL: healthCheckURL)
+            groupOuts = synthesizedGroups(nodeTags: nodeTags, overrides: overrides, healthCheckURL: healthCheckURL, blocked: blocked)
             master = masterTag
         }
         // relay 链的末跳是真实节点出站：给 relay 组名标上末跳协议，供 UI 成员显示。
@@ -240,13 +278,13 @@ enum ProxyTopology {
             if let t = o["tag"] as? String, let p = (o["type"] as? String)?.lowercased() { protoByTag[t] = p }
         }
         // 多订阅分流：其它订阅各成一组，追加在本订阅分组之后（分组页一并展示、可切节点）。
-        var usedTags = Set((nodeOuts + dialerOuts + relayOuts + groupOuts).compactMap { $0["tag"] as? String })
+        var usedTags = reserved.union((nodeOuts + dialerOuts + relayOuts + groupOuts).compactMap { $0["tag"] as? String })
         var subscriptionTags: [UUID: String] = [:]
         if let currentSubscriptionID { subscriptionTags[currentSubscriptionID] = master }
         var extraNodeOuts: [[String: Any]] = []
         var extraGroupTags: Set<String> = []
         for ex in extras where ex.id != currentSubscriptionID {
-            let built = extraSubscriptionOutbounds(ex, usedTags: &usedTags, overrides: overrides,
+            let built = extraSubscriptionOutbounds(ex, usedTags: &usedTags, overrides: overrides, rejected: rejected,
                                                    healthCheckURL: healthCheckURL)
             guard let tag = built.selectorTag else { continue }
             subscriptionTags[ex.id] = tag
@@ -259,6 +297,7 @@ enum ProxyTopology {
         }
 
         var chainOuts = nodeOuts + dialerOuts + relayOuts + extraNodeOuts
+        clearPlaceholderDetours(&chainOuts)
         sanitizeDetours(&chainOuts, groups: groupOuts)
         // 订阅自带前置被断开（目标没了 / 成环）的节点，补挂用户前置；再校验一遍（前置在本订阅内时仍可能成环）。
         if let dialerTag {
@@ -266,14 +305,15 @@ enum ProxyTopology {
             var patched = false
             for i in chainOuts.indices {
                 guard let t = chainOuts[i]["tag"] as? String, nodeTagSet.contains(t), t != dialerTag,
-                      chainOuts[i]["detour"] == nil else { continue }
+                      chainOuts[i]["detour"] == nil, !isPlaceholder(chainOuts[i]) else { continue }
                 chainOuts[i]["detour"] = dialerTag
                 patched = true
             }
             if patched { sanitizeDetours(&chainOuts, groups: groupOuts) }
         }
         return Result(outbounds: chainOuts + groupOuts, master: master,
-                      groupOutbounds: groupOuts, protoByTag: protoByTag, hasNodes: true,
+                      groupOutbounds: groupOuts, protoByTag: protoByTag,
+                      nodeByTag: Dictionary(uniqueKeysWithValues: taggedNodes.map { ($0.tag, $0.node) }), hasNodes: true,
                       subscriptionTags: subscriptionTags, extraGroupTags: extraGroupTags)
     }
 
@@ -281,24 +321,19 @@ enum ProxyTopology {
     /// 节点自带 dialer-proxy 只在该订阅内按节点名映射（不导入它的分组，指向组的前置丢弃）。
     nonisolated static func extraSubscriptionOutbounds(_ ex: ExtraSubscription, usedTags: inout Set<String>,
                                                        overrides: [String: String],
+                                                       rejected: Set<String> = [],
                                                        healthCheckURL: String)
         -> (nodes: [[String: Any]], groups: [[String: Any]], selectorTag: String?) {
-        var (outs, nameToTag) = nodeOutbounds(ex.nodes)
+        var (outs, nameToTag) = nodeOutbounds(tagged(ex.nodes, reserved: []), rejected: rejected)
         guard !outs.isEmpty else { return ([], [], nil) }
-        func unique(_ base: String) -> String {
-            var t = base, n = 2
-            while usedTags.contains(t) { t = "\(base) \(n)"; n += 1 }
-            usedTags.insert(t)
-            return t
-        }
         let base = ex.name.trimmingCharacters(in: .whitespaces).isEmpty ? String(localized: "订阅") : ex.name
-        let selTag = unique(base)
-        let autoGroupTag = unique(String(localized: "\(base) · 自动"))
+        let selTag = uniqueTag(base, used: &usedTags)
+        let autoGroupTag = uniqueTag(String(localized: "\(base) · 自动"), used: &usedTags)
         mapDetours(&outs, nameToTag: nameToTag, groupNames: [])
         var rename: [String: String] = [:]
         for i in outs.indices {
             guard let old = outs[i]["tag"] as? String else { continue }
-            let new = unique("\(base) · \(old)")
+            let new = uniqueTag("\(base) · \(old)", used: &usedTags)
             rename[old] = new
             outs[i]["tag"] = new
         }
@@ -306,8 +341,9 @@ enum ProxyTopology {
             if let d = outs[i]["detour"] as? String { outs[i]["detour"] = rename[d] }
         }
         let members = outs.compactMap { $0["tag"] as? String }
+        let blocked = Set(outs.filter(isPlaceholder).compactMap { $0["tag"] as? String })
         let auto: [String: Any] = [
-            "type": "urltest", "tag": autoGroupTag, "outbounds": members,
+            "type": "urltest", "tag": autoGroupTag, "outbounds": urlTestMembers(members, blocked: blocked),
             "url": healthCheckURL, "interval": "300s", "idle_timeout": "2100s",
         ]
         let selMembers = [autoGroupTag] + members
@@ -339,9 +375,8 @@ enum ProxyTopology {
     /// 它自己不挂；否则以独立出站加入（去掉它自己的 detour——其前置链属于另一个订阅，这里无从解析）。
     /// 返回需要额外加入的出站 + 前置 tag。
     nonisolated static func applyDialer(_ dialer: ProxyNode, to nodeOuts: inout [[String: Any]],
-                                        usedTags: Set<String>) -> (extra: [[String: Any]], tag: String?) {
-        guard let data = dialer.outboundJSON.data(using: .utf8),
-              var dob = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ([], nil) }
+                                        usedTags: Set<String>, rejected: Set<String> = []) -> (extra: [[String: Any]], tag: String?) {
+        guard var dob = rejected.contains(dialer.outboundJSON) ? placeholder(tag: "") : dialer.outbound else { return ([], nil) }
         var extra: [[String: Any]] = []
         let dialerTag: String
         if let idx = nodeOuts.firstIndex(where: { sameOutbound($0, dob) }), let t = nodeOuts[idx]["tag"] as? String {
@@ -361,7 +396,7 @@ enum ProxyTopology {
     }
 
     /// 同一节点判定：除 tag 外的出站配置完全一致（tag 会被唯一化，不可比）。
-    nonisolated private static func sameOutbound(_ a: [String: Any], _ b: [String: Any]) -> Bool {
+    nonisolated static func sameOutbound(_ a: [String: Any], _ b: [String: Any]) -> Bool {
         var a = a, b = b
         a["tag"] = nil; b["tag"] = nil; a["detour"] = nil; b["detour"] = nil
         return NSDictionary(dictionary: a).isEqual(to: b)
@@ -441,11 +476,10 @@ enum ProxyTopology {
     /// 递归支持多级前置），使测出的是整条链的延迟。前置是组（测速实例里没有组）或找不到 → 去掉 detour，只测本跳。
     /// dialer（用户前置，tag `dx`）与运行配置一致：挂到所有没有自带前置的节点（含补进来的前置节点）上。
     nonisolated static func standaloneOutbounds(_ nodes: [ProxyNode], pool: [ProxyNode],
-                                                dialer: ProxyNode? = nil) -> [[String: Any]] {
-        func decode(_ n: ProxyNode) -> [String: Any]? {
-            guard let data = n.outboundJSON.data(using: .utf8) else { return nil }
-            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        }
+                                                dialer: ProxyNode? = nil,
+                                                rejected: Set<String> = []) -> [[String: Any]] {
+        // 内核不接受的节点换成占位：测它自己、或经过它的链都得到超时，与实际运行一致
+        func decode(_ n: ProxyNode) -> [String: Any]? { rejected.contains(n.outboundJSON) ? placeholder(tag: "") : n.outbound }
         var byName: [String: ProxyNode] = [:]
         for n in pool + nodes where byName.index(forKey: n.label) == nil { byName[n.label] = n }
         var deps: [[String: Any]] = []
@@ -473,13 +507,18 @@ enum ProxyTopology {
             }
             outs.append(ob)
         }
-        guard let dialer, var dob = decode(dialer) else { return outs + deps }
+        guard let dialer, var dob = decode(dialer) else {
+            var all = outs + deps
+            clearPlaceholderDetours(&all)
+            return all
+        }
         dob["tag"] = "dx"
         dob["detour"] = nil
         var all = outs + deps
         for i in all.indices where all[i]["detour"] == nil && !sameOutbound(all[i], dob) {
             all[i]["detour"] = "dx"
         }
+        clearPlaceholderDetours(&all)
         return all + [dob]
     }
 
@@ -487,56 +526,55 @@ enum ProxyTopology {
     /// `Auto`(urltest, 全部节点) + `Proxy`(selector, [Auto] + 全部节点, default = override ?? Auto)。
     /// 用户在 `Proxy` 里点 `Auto` = 按延迟自动；点某节点 = 钉住该节点。
     nonisolated static func synthesizedGroups(nodeTags: [String], overrides: [String: String],
-                                              healthCheckURL: String = SettingsStore.defaultLatencyTestURL) -> [[String: Any]] {
+                                              healthCheckURL: String = SettingsStore.defaultLatencyTestURL,
+                                              blocked: Set<String> = [],
+                                              master: String = masterTag, auto autoName: String = autoTag) -> [[String: Any]] {
         let auto: [String: Any] = [
-            "type": "urltest", "tag": autoTag, "outbounds": nodeTags,
+            "type": "urltest", "tag": autoName, "outbounds": urlTestMembers(nodeTags, blocked: blocked),
             "url": healthCheckURL, "interval": "300s", "idle_timeout": "2100s",   // interval ≤ idle_timeout
         ]
-        let proxyMembers = [autoTag] + nodeTags
-        let sel = overrides[masterTag].flatMap { proxyMembers.contains($0) ? $0 : nil }
+        let proxyMembers = [autoName] + nodeTags
+        let sel = overrides[master].flatMap { proxyMembers.contains($0) ? $0 : nil }
         let proxy: [String: Any] = [
-            "type": "selector", "tag": masterTag, "outbounds": proxyMembers,
-            "default": sel ?? autoTag,
+            "type": "selector", "tag": master, "outbounds": proxyMembers,
+            "default": sel ?? autoName,
         ]
         return [auto, proxy]
     }
 
     // MARK: 节点 → 出站
 
-    /// 把订阅节点转成 sing-box 出站（tag 唯一化）；返回出站数组 + 「原始节点名 → 唯一 tag」映射（组按名引用）。
-    nonisolated static func nodeOutbounds(_ nodes: [ProxyNode]) -> (outbounds: [[String: Any]], nameToTag: [String: String]) {
+    /// 取一个未占用的 tag：重名时加序号，并登记为已占用。
+    nonisolated private static func uniqueTag(_ base: String, used: inout Set<String>) -> String {
+        var tag = base, i = 2
+        while used.contains(tag) { tag = "\(base) \(i)"; i += 1 }
+        used.insert(tag)
+        return tag
+    }
+
+    /// 给节点逐个分配唯一 tag（避开 reserved）。
+    nonisolated private static func tagged(_ nodes: [ProxyNode], reserved: Set<String>)
+        -> [(tag: String, node: ProxyNode, outbound: [String: Any])] {
+        var used = reserved
+        return nodes.compactMap { node in
+            guard var ob = node.outbound else { return nil }
+            let tag = uniqueTag(node.label.isEmpty ? "node" : node.label, used: &used)
+            ob["tag"] = tag
+            return (tag, node, ob)
+        }
+    }
+
+    /// 节点 → sing-box 出站；返回出站数组 + 「原始节点名 → 唯一 tag」映射（组按名引用）。rejected 里的换成占位。
+    nonisolated private static func nodeOutbounds(_ nodes: [(tag: String, node: ProxyNode, outbound: [String: Any])],
+                                                  rejected: Set<String>)
+        -> (outbounds: [[String: Any]], nameToTag: [String: String]) {
         var outs: [[String: Any]] = []
         var nameToTag: [String: String] = [:]
-        var used = Set<String>()
-        for node in nodes {
-            guard let data = node.outboundJSON.data(using: .utf8),
-                  var ob = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            let base = node.label.isEmpty ? "node" : node.label
-            var tag = base, i = 2
-            while used.contains(tag) { tag = "\(base) \(i)"; i += 1 }
-            used.insert(tag)
-            ob["tag"] = tag
-            outs.append(ob)
+        for (tag, node, ob) in nodes {
+            outs.append(rejected.contains(node.outboundJSON) ? placeholder(tag: tag) : ob)
             if nameToTag[node.label] == nil { nameToTag[node.label] = tag }
         }
         return (outs, nameToTag)
-    }
-
-    /// 重建「成员 tag → 节点」映射，与 `nodeOutbounds` 的取 tag / 去重逻辑完全一致，
-    /// 保证离线成员名能对回正确的节点（整组测速冷路径用）。
-    nonisolated static func tagToNodeMap(_ nodes: [ProxyNode]) -> [String: ProxyNode] {
-        var map: [String: ProxyNode] = [:]
-        var used = Set<String>()
-        for node in nodes {
-            guard let data = node.outboundJSON.data(using: .utf8),
-                  (try? JSONSerialization.jsonObject(with: data)) != nil else { continue }
-            let base = node.label.isEmpty ? "node" : node.label
-            var tag = base, i = 2
-            while used.contains(tag) { tag = "\(base) \(i)"; i += 1 }
-            used.insert(tag)
-            map[tag] = node
-        }
-        return map
     }
 
     nonisolated private static func orderedUnique(_ values: [String]) -> [String] {
@@ -568,6 +606,18 @@ enum ProxyTopology {
         var relays: [String: (head: String, outbounds: [[String: Any]])] = [:]
         var relayOrder: [String] = []
         let usedTags = Set(allNodeTags).union(groupTags)
+        let blocked = Set(nodeOutboundsByTag.filter { isPlaceholder($0.value) }.keys)
+        // 替补占位时的「可靠代理」：不是 direct，也不是（含嵌套）成员里有 DIRECT 的组，如机场常见的「全球直连」
+        let declared = Dictionary(groups.compactMap { g in (g["tag"] as? String).map { ($0, (g["members"] as? [String]) ?? []) } },
+                                  uniquingKeysWith: { a, _ in a })
+        func isProxy(_ name: String) -> Bool {
+            var stack = [name], seen = Set<String>()
+            while let cur = stack.popLast() {
+                if cur.uppercased() == "DIRECT" { return false }
+                if seen.insert(cur).inserted { stack += declared[cur] ?? [] }
+            }
+            return true
+        }
 
         // 第一遍：构建所有组，记录被跳过的
         for g in groups {
@@ -598,7 +648,7 @@ enum ProxyTopology {
             for name in declaredMembers {
                 if name.uppercased() == "DIRECT" { members.append(SpecialOutbound.direct) }
                 else if SpecialOutbound.isBlocked(name) { continue }
-                else if groupTags.contains(name) { members.append(name) }      // 嵌套组
+                else if groupTags.contains(name), name != tag { members.append(name) }      // 嵌套组（与自己同名的是节点）
                 else if let t = nameToTag[name] { members.append(t) }          // 节点名
             }
             // 去重保序
@@ -607,7 +657,7 @@ enum ProxyTopology {
                 // relay 保持声明顺序（逐跳），不做空组兜底：链不成立就整组跳过，别静默退化成直连/普通选择。
                 if let chain = relayChain(tag: tag, hops: declaredMembers.compactMap { name in
                        if name.uppercased() == "DIRECT" { return SpecialOutbound.direct }
-                       if groupTags.contains(name) { return name }
+                       if groupTags.contains(name), name != tag { return name }
                        return nameToTag[name]
                    }, nodeOutboundsByTag: nodeOutboundsByTag, usedTags: usedTags) {
                     relays[tag] = chain
@@ -626,6 +676,7 @@ enum ProxyTopology {
                 }
                 members = allNodeTags.isEmpty ? ["direct"] : allNodeTags
             }
+            if type == "urltest" { members = urlTestMembers(members, blocked: blocked, isProxy: isProxy) }
             var o: [String: Any] = ["type": type, "tag": tag, "outbounds": members]
             if type == "urltest" {
                 o["url"] = healthCheckURL
@@ -640,8 +691,7 @@ enum ProxyTopology {
             } else {
                 // selector：default 取用户手动选择（须在成员内），否则首个。
                 o["type"] = "selector"
-                let override = overrides[tag].flatMap { members.contains($0) ? $0 : nil }
-                o["default"] = override ?? members.first
+                o["default"] = defaultMember(members, override: overrides[tag], blocked: blocked, isProxy: isProxy)
             }
             outs.append(o)
         }
@@ -673,7 +723,7 @@ enum ProxyTopology {
                 if outs[i]["type"] as? String == "selector",
                    let def = outs[i]["default"] as? String,
                    !members.contains(def) {
-                    outs[i]["default"] = members.first
+                    outs[i]["default"] = defaultMember(members, override: nil, blocked: blocked, isProxy: isProxy)
                 }
             }
         }

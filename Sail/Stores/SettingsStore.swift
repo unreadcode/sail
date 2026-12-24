@@ -149,6 +149,11 @@ struct TUNConfig: Codable, Equatable {
     var mtu: Int = 9000
     var excludeCIDR: [String] = []        // route_exclude_address
 
+    /// macOS 的 TUN 网卡名只能是 `utun<数字>`；其它名字内核创建网卡时才失败，`sing-box check` 查不出来。
+    static func isValidInterfaceName(_ s: String) -> Bool {
+        s.range(of: "^utun[0-9]{1,5}$", options: .regularExpression) != nil
+    }
+
     static let stacks = ["system", "gvisor", "mixed"]
 }
 
@@ -426,6 +431,19 @@ final class SettingsStore {
 
     nonisolated private static func nsRegularExpressionEscapedPattern(_ value: String) -> String {
         NSRegularExpression.escapedPattern(for: value)
+    }
+
+    /// 用内核校验一组域名正则，返回原因；nil = 可用。sing-box 用 Go 的 RE2 语法，不支持前瞻 / 反向引用等，
+    /// 而 `isValidDomainRegex` 只能按系统的 ICU 语法初筛，会放过这些。
+    static func kernelRegexError(_ regexes: [String]) async -> String? {
+        let config: [String: Any] = [
+            "outbounds": [["type": "direct", "tag": "direct"]],
+            "dns": ["servers": [["type": "local", "tag": "l"]],
+                    "rules": [["domain_regex": regexes, "server": "l"] as [String: Any]]] as [String: Any],
+        ]
+        guard case .failed(let reason) = await ConfigCheck.run(config) else { return nil }
+        // 只留最后的语法说明，前面是 `parse dns rule[0]: domain_regex: …` 之类的定位信息
+        return reason.range(of: "error parsing regexp: ").map { String(reason[$0.upperBound...]) } ?? reason
     }
 
     private static func isValidDomainRegex(_ pattern: String) -> Bool {
