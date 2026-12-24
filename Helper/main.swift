@@ -7,7 +7,7 @@
 import Foundation
 import os
 
-let kHelperVersion = "8"   // helper 自身版本：改 helper 行为时 +1，app 据此判旧并自动重装（8：清洗黑名单补齐 sing-box 1.14 写路径字段）
+let kHelperVersion = "9"   // helper 自身版本：改 helper 行为时 +1，app 据此判旧并自动重装（9：清洗前归一键名大小写，堵住 `log.OUTPUT` 之类绕过；停内核不再对已回收的 pid 补 SIGKILL）
 let kSocketPath = "/var/run/com.unreadcode.Sail.helper.sock"
 let kSupportDir = "/Library/Application Support/Sail"
 let kSingBoxPath = kSupportDir + "/sing-box"      // root 所有的可信副本
@@ -143,7 +143,13 @@ func stopSingBox() {
         kill(pid, SIGTERM)
         var status: Int32 = 0
         var exited = false
-        for _ in 0..<30 { if waitpid(pid, &status, WNOHANG) == pid { exited = true; break }; usleep(100_000) }
+        for _ in 0..<30 {
+            let r = waitpid(pid, &status, WNOHANG)
+            // ECHILD：看门狗线程的 reapIfExited 抢先回收了 → 同样是已退出。不认它会白等 3s，
+            // 还会以 root 向一个已释放（可能被复用）的 pid 发 SIGKILL。
+            if r == pid || (r == -1 && errno == ECHILD) { exited = true; break }
+            usleep(100_000)
+        }
         if !exited { kill(pid, SIGKILL); waitpid(pid, &status, 0) }
         clearPID(ifEqual: pid)
     }
@@ -170,6 +176,8 @@ let kDeniedKeys: Set<String> = [
     "pid_file",           // network namespace（1.14+）
     "usages_path",        // ccm / ocm 服务用量统计（1.14+）
     "credential_path",    // ccm / ocm 服务会回写刷新后的凭据（1.14+）
+    "wrapper_path",       // openconnect 端点 csd / hip / tncc 主机检查：执行外部程序（1.14+）
+    "ssh_server",         // tailscale 端点内置 SSH 服务：等于对外开放 root 登录（1.14+）
 ]
 /// 出现即拒绝的顶层段（非空时）：services 会以 root 起额外服务（API 远控、DNS resolved、USB/IP 等），
 /// network_namespaces 会改动系统网络命名空间；Sail 自身都不生成。
@@ -177,11 +185,46 @@ let kDeniedSections: Set<String> = ["services", "network_namespaces"]
 /// 出现即拒绝的出站 / 端点类型。
 let kDeniedTypes: Set<String> = ["tor"]
 
+/// 清洗逻辑按名字查找的全部键。sing-box（Go encoding/json）匹配键名**不区分大小写**，`log.OUTPUT`、`Services`
+/// 与小写写法等效；清洗若只认小写就能被绕过。故检查前先把这些键归一成小写。新增检查项时须一并加进来。
+let kSensitiveKeys: Set<String> = kDeniedKeys.union(kDeniedSections).union([
+    "type", "outbounds", "endpoints", "log", "output",
+    "experimental", "cache_file", "path", "clash_api", "external_ui",
+])
+
+/// 按 Go 的折叠规则归一键名：先大写再小写，才能覆盖 `ſ`(U+017F)→s、`K`(U+212A)→k 这类特殊等价字符。
+func foldKey(_ k: String) -> String { k.uppercased().lowercased() }
+
+/// 递归归一敏感键名。同一对象里出现折叠后重名的敏感键 → 返回 nil（内核取哪个不可预期，直接拒绝）。
+/// 只改敏感键：其余键（HTTP 头、域名映射等）和所有值保持原样。
+func canonicalizeKeys(_ v: Any) -> Any? {
+    if let o = v as? [String: Any] {
+        var r: [String: Any] = [:]
+        for (k, x) in o {
+            let f = foldKey(k)
+            let key = kSensitiveKeys.contains(f) ? f : k
+            guard r[key] == nil, let y = canonicalizeKeys(x) else { return nil }
+            r[key] = y
+        }
+        return r
+    }
+    if let a = v as? [Any] {
+        var r: [Any] = []
+        for x in a { guard let y = canonicalizeKeys(x) else { return nil }; r.append(y) }
+        return r
+    }
+    return v
+}
+
 /// 清洗配置。返回 (清洗后的 JSON, 给用户看的改写说明) 或错误。
 func sanitizeConfig(_ json: String) -> (String?, [String], String?) {
     guard let d = json.data(using: .utf8),
-          var root = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else {
+          let parsed = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else {
         return (nil, [], "invalid config json")
+    }
+    // 0) 键名大小写归一：后续检查与最终写出的配置都基于归一后的对象
+    guard var root = canonicalizeKeys(parsed) as? [String: Any] else {
+        return (nil, [], "配置含仅大小写不同的重复字段，已拒绝")
     }
     // 1) 递归找禁用键
     func findDenied(_ v: Any, _ path: String) -> String? {

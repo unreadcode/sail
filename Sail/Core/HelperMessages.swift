@@ -10,6 +10,7 @@ enum HelperMessages {
         switch raw {
         case "配置无效": return String(localized: "配置无效")
         case "配置序列化失败": return String(localized: "配置序列化失败")
+        case "配置含仅大小写不同的重复字段，已拒绝": return String(localized: "配置含仅大小写不同的重复字段，已拒绝")
         case "内核未安装到特权目录": return String(localized: "内核未安装到特权目录")
         case "内核二进制非 root 所有，拒绝": return String(localized: "内核二进制非 root 所有，拒绝")
         case "写配置失败": return String(localized: "写配置失败")
