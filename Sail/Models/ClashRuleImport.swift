@@ -97,6 +97,20 @@ enum ClashRuleImport {
                 case .transient: return false
                 }
                 sbRules.append(withAction(["rule_set": [tag]], out))
+                // Clash 会先解析域名再比对 GEOIP（除非写了 no-resolve），sing-box 只比对已经是 IP 的目标。
+                // 不能照搬成 resolve 动作：解析后走代理的连接也改按本地解析出的 IP 拨号（丢掉节点侧 DNS），解析失败还会直接断开。
+                // 国内这条改为再补一条：目标还是域名时比对内置的国内域名表，不用解析。
+                // 已是 IP 的（TUN）不能比对域名：嗅探出的国内域名可能落在境外 IP，Clash 会让它继续往下匹配。
+                if tag == "geoip-cn", !parts.dropFirst(3).contains(where: { $0.lowercased() == "no-resolve" }),
+                   let local = GeoData.localRuleSet("geosite-cn") {
+                    if seenTags.insert("geosite-cn").inserted {
+                        ruleSetDefs.append(["type": "local", "tag": "geosite-cn", "format": "binary", "path": local.path])
+                    }
+                    sbRules.append(withAction(["type": "logical", "mode": "and", "rules": [
+                        ["rule_set": ["geosite-cn"]],
+                        ["ip_cidr": ["0.0.0.0/0", "::/0"], "invert": true],
+                    ] as [[String: Any]]], out))
+                }
 
             default:
                 var m = Matchers()
@@ -285,9 +299,11 @@ enum ClashRuleImport {
                   let path = set["path"] as? String else { return set }
             if path.hasPrefix("/") && FileManager.default.fileExists(atPath: path) { return set }
             let fallback = dir.appendingPathComponent(URL(fileURLWithPath: path).lastPathComponent)
-            guard FileManager.default.fileExists(atPath: fallback.path) else { return set }
+            // 指向内置 geo 的存的是绝对路径：数据迁到别的用户目录后要重新定位
+            guard let found = FileManager.default.fileExists(atPath: fallback.path) ? fallback
+                    : (set["tag"] as? String).flatMap({ GeoData.localRuleSet($0) }) else { return set }
             var fixed = set
-            fixed["path"] = fallback.path
+            fixed["path"] = found.path
             return fixed
         }
     }

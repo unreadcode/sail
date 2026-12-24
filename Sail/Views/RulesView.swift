@@ -520,6 +520,12 @@ private struct SubscriptionRulesView: View {
         if (rule["ip_is_private"] as? Bool) == true {
             return SubRule(kind: "ip_is_private", value: "private", rawValue: "ip_is_private=true", target: target)
         }
+        // 复合规则（GEOIP,CN 补的国内域名那条）：主条件在第一个子规则
+        if rule["type"] as? String == "logical", var sub = (rule["rules"] as? [[String: Any]])?.first {
+            sub["outbound"] = rule["outbound"]
+            sub["action"] = rule["action"]
+            return describeRule(sub)
+        }
         let rawValue = describeValue(rule)
         return SubRule(kind: "rule", value: rawValue, rawValue: rawValue, target: target)
     }
