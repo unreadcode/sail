@@ -200,6 +200,9 @@ final class SettingsStore {
     // DNS 配置变更防抖：300ms 内多次修改只触发一次重启
     private var dnsRestartTask: Task<Void, Never>?
 
+    /// 正在为开启 TUN 申请管理员授权 / 安装特权组件（开关此时还没真正改变）。
+    private(set) var tunAuthorizing = false
+
     private init() { load() }
 
     // MARK: 修改（自动落盘）
@@ -210,6 +213,12 @@ final class SettingsStore {
         guard (1...65535).contains(port), port != mixedPort else { return }
         mixedPort = port
         save()
+        applyToKernel()
+    }
+
+    /// 设置改动写进了运行配置 → 让内核按需重启生效。不在这里判内核是否在跑（见 restartIfConfigChanged）。
+    private func applyToKernel() {
+        Task { await KernelRunner.shared.restartIfConfigChanged() }
     }
 
     /// 带防御性校正的端口设置，供外部调用（如未来的 API/插件集成）
@@ -222,6 +231,7 @@ final class SettingsStore {
         guard value != allowLan else { return }
         allowLan = value
         save()
+        applyToKernel()   // 监听地址在内核启动时定死：不重启的话，关掉后代理仍对局域网开放
     }
 
     func setSilentStart(_ value: Bool) {
@@ -308,12 +318,11 @@ final class SettingsStore {
 
     /// DNS 配置变更防抖：300ms 内多次修改只触发一次内核重启
     private func scheduleRestartForDNSChange() {
-        guard KernelRunner.shared.isRunning else { return }
         dnsRestartTask?.cancel()
         dnsRestartTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
-            await KernelRunner.shared.restart()
+            await KernelRunner.shared.restartIfConfigChanged()
         }
     }
 
@@ -428,9 +437,7 @@ final class SettingsStore {
         guard level != kernelLogLevel else { return }
         kernelLogLevel = level
         save()
-        if KernelRunner.shared.isRunning {
-            Task { await KernelRunner.shared.restart() }
-        }
+        applyToKernel()
     }
 
     func setLatencyTestURL(_ raw: String) {
@@ -438,9 +445,7 @@ final class SettingsStore {
         latencyTestURL = v
         save()
         // url-test 出站的健康检查地址写在运行配置里，改动后需重启内核才能生效。
-        if KernelRunner.shared.isRunning {
-            Task { await KernelRunner.shared.restart() }
-        }
+        applyToKernel()
     }
 
     static func validLatencyTestURL(_ raw: String) -> String? {
@@ -487,9 +492,7 @@ final class SettingsStore {
         guard mode != routeMode else { return }
         routeMode = mode
         save()
-        if KernelRunner.shared.isRunning {
-            Task { await KernelRunner.shared.restart() }
-        }
+        applyToKernel()
     }
 
     func setImportSubscriptionRules(_ on: Bool) {
@@ -500,8 +503,8 @@ final class SettingsStore {
         Task {
             if on, let id = SubscriptionStore.shared.selectedSubscription?.id {
                 await SubscriptionStore.shared.refresh(id, viaProxy: KernelRunner.shared.isRunning)
-            } else if KernelRunner.shared.isRunning {
-                await KernelRunner.shared.restart()
+            } else {
+                await KernelRunner.shared.restartIfConfigChanged()
             }
         }
     }
@@ -510,9 +513,7 @@ final class SettingsStore {
         guard strategy != dnsStrategy, Self.dnsStrategies.contains(strategy) else { return }
         dnsStrategy = strategy
         save()
-        if KernelRunner.shared.isRunning {
-            Task { await KernelRunner.shared.restart() }
-        }
+        applyToKernel()
     }
 
     /// 系统代理开关：与 TUN 独立，可共存。内核随 app 常驻，这里只接管/释放系统代理。
@@ -521,32 +522,52 @@ final class SettingsStore {
         systemProxyEnabled = on
         save()
         let runner = KernelRunner.shared
-        if runner.isRunning {
-            if on { SystemProxy.enable(port: mixedPort) } else { SystemProxy.disable() }
-        } else {
-            await runner.start()   // 内核应常驻；若没在跑则拉起，start() 会按当前开关接管
-        }
+        // 关：无论内核什么状态都立刻撤下。崩溃退避 / 重启期间系统代理可能仍指着本地端口，跳过就会一直残留到退出之后。
+        // 开：内核在跑才接管；没在跑则由下面的 start() 起来后接管。
+        if !on || runner.isRunning { await runner.syncSystemProxy().value }
+        if !runner.isRunning { await runner.start() }   // 内核应常驻；若没在跑则拉起
         IPInfo.shared.scheduleRefresh()   // 出口 IP 可能变了，5s 后自动刷一次（仅此一处触发自动刷新）
     }
 
     /// 虚拟网卡(TUN)开关：与系统代理独立，可共存。增删 tun inbound 需重启内核生效。
     func setTunEnabled(_ on: Bool) async {
-        guard on != tunEnabled else { return }
+        guard on != tunEnabled, !tunAuthorizing else { return }
+        let runner = KernelRunner.shared
+        runner.errorMessage = ""
+        // 先把特权组件准备好（首次安装 / 旧版升级 / 失联重装），再改开关、停内核：用户取消授权时现有连接原样不动。
+        if on {
+            tunAuthorizing = true
+            let ok = await runner.prepareHelper()
+            tunAuthorizing = false
+            guard ok else {
+                let msg = String(localized: "未能安装 TUN 特权组件（需管理员授权）")
+                runner.errorMessage = msg
+                // 现有连接没受影响，提示过一会儿自动收起
+                Task {
+                    try? await Task.sleep(for: .seconds(10))
+                    if runner.errorMessage == msg { runner.errorMessage = "" }
+                }
+                return
+            }
+        }
         tunEnabled = on
         save()
-        let runner = KernelRunner.shared
-        if runner.isRunning { await runner.restart() }  // start() 会按需申请 TUN 权限
-        else { await runner.start() }
+        // 不看当前是否在跑：正在启动时会排到启动完成后再重启，否则这次切换会丢
+        await runner.restart()
         IPInfo.shared.scheduleRefresh()   // 出口 IP 可能变了，5s 后自动刷一次
+    }
+
+    /// 启动内核时特权组件装不上（多为用户取消授权）：只关开关并落盘，由调用方继续以用户态启动。
+    func revertTunAfterInstallFailure() {
+        tunEnabled = false
+        save()
     }
 
     func setTUN(_ config: TUNConfig) {
         guard config != tun else { return }
         tun = config
         save()
-        if KernelRunner.shared.isRunning, tunEnabled {
-            Task { await KernelRunner.shared.restart() }
-        }
+        if tunEnabled { applyToKernel() }
     }
 
     // MARK: 落盘模型（嵌套 app，便于日后扩展 window 等字段）

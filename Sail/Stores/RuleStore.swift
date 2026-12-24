@@ -282,7 +282,7 @@ final class RuleStore {
                 ports.append(p)
             }
         }
-        return (Array(Set(ports)).sorted(), Array(Set(ranges)))
+        return (Array(Set(ports)).sorted(), Array(Set(ranges)).sorted())
     }
 
     /// geo 规则用到的远程 rule_set 定义（去重）；下载走主选择器（无代理则直连）。
@@ -348,9 +348,7 @@ final class RuleStore {
 
     private func persistAndApply() {
         save()
-        if KernelRunner.shared.isRunning {
-            Task { await KernelRunner.shared.restart() }
-        }
+        Task { await KernelRunner.shared.restartIfConfigChanged() }
     }
 
     private func load() {

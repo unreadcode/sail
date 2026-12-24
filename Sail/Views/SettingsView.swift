@@ -244,7 +244,7 @@ private struct SingBoxCard: View {
     var body: some View {
         Card(padding: 0) {
             VStack(spacing: 0) {
-                settingRow("混合代理端口", "HTTP / SOCKS 共用的本地监听端口（重启内核后生效）") {
+                settingRow("混合代理端口", "HTTP / SOCKS 共用的本地监听端口（修改后内核自动重启）") {
                     VStack(alignment: .trailing, spacing: 4) {
                         TextField("", text: $portText)
                             .textFieldStyle(.roundedBorder)
@@ -426,6 +426,11 @@ private struct SingBoxCard: View {
             portError = String(localized: "端口需为 1-65535 的数字")
             return
         }
+        // 改端口会立刻重启内核：先确认新端口能监听，别为一个用不了的端口停掉正在工作的内核
+        guard port == store.mixedPort || KernelRunner.shared.isPortAvailable(port) else {
+            portError = String(localized: "端口 \(String(port)) 已被占用或无权使用")
+            return
+        }
         store.setMixedPort(port)
         portText = String(store.mixedPort)
         portError = nil
@@ -503,7 +508,7 @@ private struct SingBoxCard: View {
     private func installTUNService() {
         tunBusy = true
         Task {
-            _ = await HelperManager.install()
+            if await HelperManager.install() { KernelRunner.shared.errorMessage = "" }
             tunGranted = HelperManager.isInstalled
             tunBusy = false
         }

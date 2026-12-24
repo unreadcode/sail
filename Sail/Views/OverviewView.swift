@@ -113,7 +113,7 @@ struct OverviewView: View {
                     subtitle: settings.tunEnabled ? "已接管全局流量" : "接管全局流量，需管理员权限",
                     isOn: tunBinding
                 )
-                if !runner.errorMessage.isEmpty && !connected {
+                if !runner.errorMessage.isEmpty {   // 已连接时也显示：如 TUN 授权被取消、已退回用户态
                     hintBox(runner.errorMessage, warning: true)
                 }
             }
@@ -126,7 +126,8 @@ struct OverviewView: View {
     }
 
     private var tunBinding: Binding<Bool> {
-        Binding(get: { settings.tunEnabled },
+        // 授权框弹出期间先显示为开；取消后值变回 false，开关才会弹回
+        Binding(get: { settings.tunEnabled || settings.tunAuthorizing },
                 set: { v in Task { await settings.setTunEnabled(v) } })
     }
 
@@ -146,7 +147,7 @@ struct OverviewView: View {
                     .buttonStyle(.borderless).help("虚拟网卡配置")
             }
             Spacer(minLength: 8)
-            Toggle("", isOn: isOn).labelsHidden().toggleStyle(.switch).disabled(runner.isBusy)
+            Toggle("", isOn: isOn).labelsHidden().toggleStyle(.switch).disabled(runner.isBusy || settings.tunAuthorizing)
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(Color(nsColor: .quaternaryLabelColor).opacity(0.3), in: RoundedRectangle(cornerRadius: 10, style: .continuous))

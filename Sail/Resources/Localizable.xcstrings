@@ -374,24 +374,24 @@
         }
       }
     },
-    "HTTP / SOCKS 共用的本地监听端口（重启内核后生效）" : {
+    "HTTP / SOCKS 共用的本地监听端口（修改后内核自动重启）" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Local listening port shared by HTTP / SOCKS (takes effect after restarting the core)"
+            "value" : "Local listening port shared by HTTP / SOCKS (the core restarts automatically when changed)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "HTTP / SOCKS 共用的本地监听端口（重启内核后生效）"
+            "value" : "HTTP / SOCKS 共用的本地监听端口（修改后内核自动重启）"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "HTTP / SOCKS 共用的本地監聽端口（重啓內核後生效）"
+            "value" : "HTTP / SOCKS 共用的本地監聽端口（修改後內核自動重啓）"
           }
         }
       }
@@ -7245,6 +7245,28 @@
         }
       }
     },
+    "端口 %@ 已被占用或无权使用" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Port %@ is in use or not permitted"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "端口 %@ 已被占用或无权使用"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "端口 %@ 已被佔用或無權使用"
+          }
+        }
+      }
+    },
     "端口需为 1-65535 的数字" : {
       "localizations" : {
         "en" : {
@@ -9067,6 +9089,28 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "配置含 TUN（root）模式下不允許的字段 %@，已拒絕"
+          }
+        }
+      }
+    },
+    "配置含仅大小写不同的重复字段，已拒绝" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Config rejected: it has duplicate fields that differ only in letter case"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置含仅大小写不同的重复字段，已拒绝"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "配置含僅大小寫不同的重複字段，已拒絕"
           }
         }
       }

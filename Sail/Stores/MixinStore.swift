@@ -62,12 +62,16 @@ final class MixinStore {
     func setEnabled(_ on: Bool) { guard on != enabled else { return }; enabled = on; persistAndApply() }
     func setPriority(_ p: Priority) { guard p != priority else { return }; priority = p; persistAndApply() }
 
-    /// 编辑完点「应用」：落盘并（启用且运行中时）重启内核生效。
-    func applyNow() { save(); if KernelRunner.shared.isRunning { Task { await KernelRunner.shared.restart() } } }
+    /// 编辑完点「应用并重启」：落盘并重启内核。运行中一律真重启——Mixin 可能引用外部文件，文本没变内容也可能变了。
+    func applyNow() {
+        save()
+        let runner = KernelRunner.shared
+        Task { if runner.runState != .stopped { await runner.restart() } else { await runner.restartIfConfigChanged() } }
+    }
 
     private func persistAndApply() {
         save()
-        if KernelRunner.shared.isRunning { Task { await KernelRunner.shared.restart() } }
+        Task { await KernelRunner.shared.restartIfConfigChanged() }
     }
 
     // MARK: 持久化

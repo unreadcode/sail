@@ -29,7 +29,11 @@ final class KernelRunner {
     private var process: Process?
     private var ranViaHelper = false   // 本次内核是否由特权 helper(root) 启动（TUN 模式）
     private var helperStaleChecked = false   // 本会话是否已做过 helper 过期检查（只做一次，免重复弹授权）
-    private var lastAppliedConfig: String?   // 上次成功启动所用配置（归一化 JSON）；用于「无变化跳过重启」
+    private var lastAppliedConfig: String?   // 最近一次启动所用配置（归一化 JSON）；用于「无变化跳过重启」
+    private var startFailed = false          // 上次启动失败 / 连崩后已放弃自动重启：用户改了配置就该再试一次
+    private var activeMixedPort = SettingsStore.defaultPort   // 当前内核实际监听的 mixed 端口（设置里的可能刚改、尚未重启生效）
+    private var systemProxyTask: Task<Void, Never>?   // 串行化系统代理的接管 / 撤下
+    private var systemProxyApplied = false            // 本会话是否向系统写过代理且尚未撤下（退出收尾据此兜底）
     private let maxLogLines = 2000
 
     // 内核异常退出后的自动重启：限次 + 退避，避免坏配置导致的无限快速重启循环
@@ -92,6 +96,7 @@ final class KernelRunner {
         // 第二个内核 bind 127.0.0.1:7890 失败 → FATAL → 触发限次自动重启 → 反复刷「address already in use」。
         // （切 TUN 时尤甚：托盘/概览两个开关 + 托盘重启 + 订阅自动更新 + 看门狗重启都可能并发进来。）
         runState = .starting
+        startFailed = false
         errorMessage = ""
         if !auto {
             crashCount = 0
@@ -123,23 +128,10 @@ final class KernelRunner {
 
         // TUN 需 root：经特权 helper 以 root 起内核（替代 setuid）。helper 未装则先弹一次管理员授权安装。
         if SettingsStore.shared.tunEnabled {
-            if !HelperManager.isInstalled {
-                let ok = await HelperManager.install()
-                if !ok {
-                    runState = .stopped
-                    errorMessage = String(localized: "未能安装 TUN 特权组件（需管理员授权）")
-                    disableSystemProxyIfNeeded()
-                    return
-                }
-            } else if !auto, !helperStaleChecked {
-                // helper / root 内核过期检查每个会话只做一次（首次启动时）：避免每次切订阅/切节点的 restart
-                // 都弹管理员授权。仅用户主动启动时检查，崩溃自动重启不打扰。
-                helperStaleChecked = true
-                if await HelperManager.isStale() {
-                    _ = await HelperManager.install()          // 重装 helper 顺带把内置内核刷到 root（失败不致命，继续用旧的）
-                } else if await HelperManager.kernelNeedsSync() {
-                    _ = await HelperManager.syncBundledKernel() // helper 没过期但 root 内核比内置旧：随新版刷到 root
-                }
+            if await !prepareHelper(auto: auto) {
+                // 用户拒绝授权 / 安装失败：关掉 TUN 开关，退回用户态内核继续，别让用户连原本可用的代理也没了。
+                SettingsStore.shared.revertTunAfterInstallFailure()
+                errorMessage = String(localized: "未能安装 TUN 特权组件（需管理员授权）")
             }
         }
 
@@ -152,19 +144,23 @@ final class KernelRunner {
         // → 崩溃重启循环（用户实测：关 TUN 内核反复重启）。故这里盯端口这个 ground truth：仍被占就催 helper 再停，
         // 直到空出或到上限（v6 helper 的 stop 会按可执行路径把跟踪不到的 root 孤儿也一并扫掉）。
         if !useHelper {
-            let port = SettingsStore.shared.mixedPort
-            let lan = SettingsStore.shared.allowLan
             // 先停掉任何还占着 7890 的内核（root 经 helper 的 v6 sweep 按路径扫；用户态经 pkill）。
             if HelperManager.isInstalled { _ = await SailHelperClient.stopKernel() }
             await Task.detached(priority: .utility) { Self.killStrayKernels() }.value
-            // 再等 7890 真正「可 bind」才 spawn。根因(用户实测确认)：上个内核在 7890 上的连接被杀后进入 TIME_WAIT，
-            // sing-box mixed 入站没用上 SO_REUSEADDR，撞 TIME_WAIT 会 bind 失败；而 TIME_WAIT 没有 listener，
-            // 旧的 connect 探测(portListening)看不到它 → 误判端口空着、放内核去 bind → FATAL 反复重启。
-            // 改用 bind 探测(portBindable)这个 ground truth：bind 不上就静等（TIME_WAIT 最长 2×MSL≈30s 自然消解），
-            // 期间不 spawn、不刷 FATAL、不计崩溃（无内核时系统走直连，用户照常上网）。
+            // 再等 7890 真正「可 bind」才 spawn。上个内核在 7890 上的连接被杀后进入 TIME_WAIT，没有 listener，
+            // 光靠 connect 探测(portListening)看不到 → 误判端口空着、放内核去 bind → FATAL 反复重启（用户实测确认过）。
+            // 故用与内核同条件的 bind 探测(portBindable)作 ground truth：bind 不上就静等（TIME_WAIT 最长 2×MSL≈30s 自解），
+            // 期间不 spawn、不刷 FATAL、不计崩溃。普通重启时同条件 bind 能直接复用 TIME_WAIT 端口，不会空等。
+            // 另要求端口上已无 listener：SO_REUSEADDR 下 0.0.0.0 与 127.0.0.1 可并存，切「允许局域网」时须等旧内核真退出。
             var waited = 0
+            var port = SettingsStore.shared.mixedPort
             while waited < 140 {
-                if await Task.detached(priority: .utility, operation: { Self.portBindable(port, lan: lan) }).value { break }
+                // 每轮重读：等待期间用户可能改了端口 / 局域网开关，而配置在等待结束后才生成
+                port = SettingsStore.shared.mixedPort
+                let p = port, lan = SettingsStore.shared.allowLan
+                if await Task.detached(priority: .utility, operation: {
+                    Self.portBindable(p, lan: lan) && !Self.portListening(p)
+                }).value { break }
                 if runState != .starting { return }
                 waited += 1
                 if waited == 1 || waited % 8 == 0 {
@@ -180,9 +176,14 @@ final class KernelRunner {
         }
 
         do {
+            // 整个启动只生成这一份配置，启动用它、事后比对也用它。启动期间设置又变了的话，
+            // 排在后面的 restartIfConfigChanged 才能比出差异并补一次重启（重新生成来当基线会把差异掩盖掉）。
+            // TUN 入站按上面定下的 useHelper 走：等待期间切了 TUN 也不能让用户态内核带上 tun 入站（无 root 必崩）。
+            let config = makeConfig(tun: useHelper)
+            lastAppliedConfig = Self.normalized(config)
+            let port = SettingsStore.shared.mixedPort
             if useHelper {
                 // helper 模式：配置交给 root helper 起 sing-box（TUN 需要 root，本进程不持有内核进程）
-                let config = makeConfig()
                 let data = try JSONSerialization.data(withJSONObject: config)
                 let (ok, err) = await SailHelperClient.startKernel(config: String(decoding: data, as: UTF8.self))
                 guard ok else {
@@ -201,7 +202,7 @@ final class KernelRunner {
                 startHelperWatch()     // 监测崩溃并自动重启（守护在 .running 才动作，启动窗口内空转）
             } else {
                 ranViaHelper = false
-                try writeConfig()
+                try writeRuntimeConfigCopy(config)
                 let proc = Process()
                 proc.executableURL = KernelPaths.binary
                 proc.arguments = ["run", "-c", KernelPaths.runtimeConfig.path]
@@ -228,22 +229,28 @@ final class KernelRunner {
             // 等 clash_api 真正就绪再转入 .running：内核 bind 端口需时间，过早置 running 会让各处
             // 轮询（/traffic、/connections、/proxies）打向尚未监听的 clash_api 端口，刷一屏 connection refused
             // ——尤其更新订阅触发 restart() 时最明显。期间保持 .starting（isRunning=false），轮询自然不发。
-            await waitForClashAPIReady()
+            let ready = await waitForClashAPIReady()
             guard runState == .starting else { return }   // 期间崩溃/被停 → 已置 stopped/stopping，放弃转 running
+            // helper 模式没有 terminationHandler：helper 只保证 spawn 成功，内核随后因坏配置秒退这里收不到通知。
+            // 故没等到就绪时问一次 helper，确认已退出就走崩溃处理，别显示「运行中」还把系统代理指向死端口。
+            // 还活着则照常转 running（可能只是启动慢）。
+            if useHelper, !ready {
+                let alive = await helperKernelAlive()
+                guard runState == .starting else { return }
+                if !alive { handleHelperCrash(); return }
+            }
+            activeMixedPort = port
             runState = .running
-            lastAppliedConfig = normalizedConfig()   // 记下本次配置，供后续「无变化跳过重启」比对
 
             // 系统代理开关开启则接管系统代理（与 TUN 独立，可共存）
-            if SettingsStore.shared.systemProxyEnabled {
-                let port = SettingsStore.shared.mixedPort
-                Task.detached { SystemProxy.enable(port: port) }
-            }
+            if SettingsStore.shared.systemProxyEnabled { syncSystemProxy() }
             TrafficMonitor.shared.start()
         } catch {
             process = nil
             startedAt = nil
             ranViaHelper = false
             runState = .stopped
+            startFailed = true
             errorMessage = String(localized: "启动失败：\(error.localizedDescription)")
             disableSystemProxyIfNeeded()
         }
@@ -251,9 +258,63 @@ final class KernelRunner {
 
     /// 内核未在运行却仍开着系统代理 → OS 代理指向死端口会黑洞断网。保留开关状态（内核恢复后会自动重启代理），仅在 OS 层撤下。
     private func disableSystemProxyIfNeeded() {
-        if SettingsStore.shared.systemProxyEnabled {
-            Task.detached { SystemProxy.disable() }
+        if SettingsStore.shared.systemProxyEnabled { syncSystemProxy() }
+    }
+
+    /// 让 OS 层的系统代理与当前状态一致：开关开启且内核在跑 → 指向实际监听端口，否则撤下。
+    /// 逐个排队、**轮到执行时才读状态**：快速开关 / 启停交错时，最后一次总按最新状态落定，不会被先前排队的操作覆盖。
+    /// 只在「开关变化」或「开关开着时内核起停」时调用，免得平白清掉用户自己或别的软件设的代理。
+    @discardableResult
+    func syncSystemProxy() -> Task<Void, Never> {
+        let prev = systemProxyTask
+        let task = Task { @MainActor in
+            await prev?.value
+            let on = SettingsStore.shared.systemProxyEnabled && self.isRunning
+            let port = self.activeMixedPort
+            if on { self.systemProxyApplied = true }
+            await Task.detached { on ? SystemProxy.enable(port: port) : SystemProxy.disable() }.value
+            if !on { self.systemProxyApplied = false }
         }
+        systemProxyTask = task
+        return task
+    }
+
+    /// 确保 TUN 特权 helper 可用（必要时弹管理员授权），返回能否以 TUN 启动。
+    /// 开启 TUN 时由 SettingsStore 在停掉现有内核**之前**先调一次，startCore 里再调则多半直接通过。
+    func prepareHelper(auto: Bool = false) async -> Bool {
+        guard HelperManager.isInstalled else { return await HelperManager.install() }
+        if auto { return true }   // 崩溃自动重启不弹授权打扰
+        // plist 在位不等于 helper 活着（后台项被禁用、上次 bootstrap 失败）：连不上就重装
+        var reachable = await SailHelperClient.ping()
+        if !reachable {
+            try? await Task.sleep(for: .milliseconds(500))
+            reachable = await SailHelperClient.ping()
+        }
+        if !reachable { return await HelperManager.install() }
+        // helper / root 内核过期检查每个会话只做一次：避免每次切订阅/切节点的 restart 都弹管理员授权。
+        if !helperStaleChecked {
+            helperStaleChecked = true
+            if await HelperManager.isStale() {
+                _ = await HelperManager.install()          // 重装 helper 顺带把内置内核刷到 root（用户拒绝则继续用旧的）
+                return await SailHelperClient.ping()
+            } else if await HelperManager.kernelNeedsSync() {
+                _ = await HelperManager.syncBundledKernel() // helper 没过期但 root 内核比内置旧：随新版刷到 root
+            }
+        }
+        return true
+    }
+
+    /// 端口是否可供内核监听（没被占用、无需特权）。当前内核自己正用的端口视为可用。
+    func isPortAvailable(_ port: Int) -> Bool {
+        if port == activeMixedPort, runState != .stopped { return true }
+        return Self.portBindable(port, lan: SettingsStore.shared.allowLan) && !Self.portListening(port)
+    }
+
+    /// 问 helper 内核是否还活着；隔 0.5s 连问两次都否才算退出，避免偶发 IPC 抖动误判。
+    private func helperKernelAlive() async -> Bool {
+        if await SailHelperClient.kernelRunning() { return true }
+        try? await Task.sleep(for: .milliseconds(500))
+        return await SailHelperClient.kernelRunning()
     }
 
     /// clash_api 端口是否已开始监听。用裸 TCP `connect()` 探测，**不走 URLSession**：
@@ -275,13 +336,16 @@ final class KernelRunner {
         return r == 0
     }
 
-    /// 端口现在能否真正 bind（与 sing-box 同条件：不设 SO_REUSEADDR）。比 `portListening`(connect 探测) 更准——
-    /// 能检出 TIME_WAIT：处于 TIME_WAIT 的端口没有 listener（connect 探测不到），却会让 bind 失败。
+    /// 端口现在能否真正 bind。必须与 sing-box **同条件**：Go 的 net 库默认给监听 socket 设 SO_REUSEADDR
+    /// （1.14.7 实测：旧内核留下 TIME_WAIT 时新内核可立即绑定），这里不设就会在每次普通重启时白等约 30s。
+    /// 仍能检出内核真绑不上的情况（端口有 listener、他人 uid 残留等），比 `portListening`(connect 探测) 更准。
     /// listen 地址要和内核一致（allowLan→0.0.0.0，否则 127.0.0.1），否则 0.0.0.0 与 127.0.0.1 的占用判断会偏。
     nonisolated private static func portBindable(_ port: Int, lan: Bool) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(UInt16(truncatingIfNeeded: port).bigEndian)
@@ -294,14 +358,15 @@ final class KernelRunner {
         return r == 0
     }
 
-    /// 轮询等待 clash_api 就绪（最多 ~4s）。期间内核崩溃/被停（runState 转出 .starting）即放弃。
-    private func waitForClashAPIReady() async {
+    /// 轮询等待 clash_api 就绪（最多 ~4s），返回是否就绪。期间内核崩溃/被停（runState 转出 .starting）即放弃。
+    private func waitForClashAPIReady() async -> Bool {
         let port = TrafficMonitor.apiPort
         for _ in 0..<27 {
-            if runState != .starting { return }
-            if await Task.detached(priority: .utility, operation: { Self.portListening(port) }).value { return }
+            if runState != .starting { return false }
+            if await Task.detached(priority: .utility, operation: { Self.portListening(port) }).value { return true }
             try? await Task.sleep(for: .milliseconds(150))
         }
+        return false
     }
 
     /// 从 app 包内置的二进制把内核播种 / 刷新到工作目录（离线可用）。
@@ -379,10 +444,12 @@ final class KernelRunner {
     /// 仅当「现在生成的配置」与「正在运行的配置」不同才重启；相同则原地不动。
     /// 用于订阅更新 / 切换订阅等场景：很多更新其实没改动节点或规则，无谓重启只会徒增断流与噪声。
     /// 整段走串行化：判定与重启之间不被别的生命周期操作插入。
+    /// **调用方不要在外面先判 `isRunning`**：内核正在启动时那样会直接丢掉这次改动；这里会排到启动完成后再比对。
     func restartIfConfigChanged() async {
         await serialized {
-            guard self.isRunning else { return }
-            if let now = self.normalizedConfig(), now == self.lastAppliedConfig {
+            // 没在跑但上次是启动失败：改端口 / 改 Mixin / 换订阅往往正是在修它，配置变了就再试一次
+            guard self.isRunning || (self.runState == .stopped && self.startFailed) else { return }
+            if let now = Self.normalized(self.makeConfig()), now == self.lastAppliedConfig {
                 self.appendLogs([String(localized: "配置无变化，跳过重启")])
                 return
             }
@@ -390,9 +457,9 @@ final class KernelRunner {
         }
     }
 
-    /// 当前配置的归一化 JSON（键排序，保证同一份配置每次序列化结果一致，可直接字符串比对）。
-    private func normalizedConfig() -> String? {
-        guard let data = try? JSONSerialization.data(withJSONObject: makeConfig(), options: [.sortedKeys]) else { return nil }
+    /// 配置的归一化 JSON（键排序，保证同一份配置每次序列化结果一致，可直接字符串比对）。
+    private static func normalized(_ config: [String: Any]) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]) else { return nil }
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -402,9 +469,9 @@ final class KernelRunner {
     nonisolated func terminateForAppExit() {
         // terminationHandler 触发的状态更新此刻已无意义，尽力发送终止信号即可
         MainActor.assumeIsolated {
-            // 先释放系统代理，避免退出后用户断网
-            if SettingsStore.shared.systemProxyEnabled {
-                SystemProxy.disable()
+            // 先释放系统代理，避免退出后用户断网。开关已关但撤下操作还没执行完就退出的情况也要兜住。
+            if SettingsStore.shared.systemProxyEnabled || systemProxyApplied {
+                SystemProxy.disable(final: true)
             }
             // helper 模式：同步停掉 root 起的内核，否则退出后残留 root TUN 占路由表 → 整机断网
             if ranViaHelper {
@@ -461,6 +528,7 @@ final class KernelRunner {
             }
         } else {
             // 连续多次崩溃：放弃自动重启，撤系统代理兜底防黑洞
+            startFailed = true
             errorMessage = String(localized: "\(why)。已连续 \(crashCount) 次异常退出，停止自动重启——请检查节点配置或查看日志。")
             disableSystemProxyIfNeeded()
         }
@@ -489,7 +557,8 @@ final class KernelRunner {
 
     /// helper 内核崩溃处理：复用直跑模式的限次退避自动重启逻辑。
     private func handleHelperCrash() {
-        guard ranViaHelper, runState == .running else { return }
+        // .starting：启动后没等到就绪、且 helper 报告内核已退出（见 startCore）
+        guard ranViaHelper, runState == .running || runState == .starting else { return }
         appendLogs([String(localized: "[监测] 连续探测失败，判定 TUN(root) 内核已退出 → 进入自动重启（注意：若此时是误判，root 内核其实还活着，会与随后启动的内核抢 7890）")])
         let uptime = startedAt.map { Date().timeIntervalSince($0) } ?? 0
         ranViaHelper = false
@@ -497,7 +566,7 @@ final class KernelRunner {
         runState = .stopped
         TrafficMonitor.shared.stop()
         helperLogTask?.cancel(); helperLogTask = nil
-        helperWatchTask = nil   // 当前 watch 正在退出
+        helperWatchTask?.cancel(); helperWatchTask = nil   // 由 startCore 调来时 watch 还在循环，须取消，免得重启后有两个
 
         if uptime > 30 { crashCount = 0 }   // 健康跑过 30s 视作偶发，重置计数
         let why = String(localized: "TUN 内核异常退出")
@@ -512,6 +581,7 @@ final class KernelRunner {
                 await self.start(auto: true)
             }
         } else {
+            startFailed = true
             errorMessage = String(localized: "\(why)。已连续 \(crashCount) 次异常退出，停止自动重启——请检查节点配置或查看日志。")
             disableSystemProxyIfNeeded()
         }
@@ -569,13 +639,8 @@ final class KernelRunner {
         s.replacingOccurrences(of: "\u{001B}\\[[0-9;]*m", with: "", options: .regularExpression)
     }
 
-    private func writeConfig() throws {
-        try FileManager.default.createDirectory(at: KernelPaths.supportDir, withIntermediateDirectories: true)
-        let config = makeConfig()
-        try writeRuntimeConfigCopy(config)
-    }
-
     private func writeRuntimeConfigCopy(_ config: [String: Any]) throws {
+        try FileManager.default.createDirectory(at: KernelPaths.supportDir, withIntermediateDirectories: true)
         let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted])
         try data.write(to: KernelPaths.runtimeConfig, options: .atomic)
         // 配置含 clash_api 的随机 secret，收紧为仅属主可读写，防本机其它进程读取后偷切节点/读流量
@@ -596,20 +661,23 @@ final class KernelRunner {
     /// 出站永远是「每节点独立出站 + 分组（机场自带 proxy-groups 或合成的 Proxy/Auto）」，与路由模式解耦
     /// （见 ProxyTopology）。规则：国内/私网直连、其余走主选择器；全局：全部走主选择器；直连：全部直连。
     /// 未选订阅 / 无节点时一律直连。
-    private func makeConfig(applyMixin: Bool = true) -> [String: Any] {
+    /// `tun`：是否带 tun 入站；nil = 按当前开关。
+    private func makeConfig(applyMixin: Bool = true, tun: Bool? = nil) -> [String: Any] {
         makeConfig(subscription: SubscriptionStore.shared.selectedSubscription,
                    overrides: ProxyGroupStore.shared.overrides,
-                   applyMixin: applyMixin)
+                   applyMixin: applyMixin,
+                   tun: tun)
     }
 
     private func makeConfig(subscription: Subscription?,
                             overrides: [String: String],
-                            applyMixin: Bool) -> [String: Any] {
+                            applyMixin: Bool,
+                            tun: Bool? = nil) -> [String: Any] {
         let settings = SettingsStore.shared
         let listen = settings.allowLan ? "0.0.0.0" : "127.0.0.1"
 
         let mode = settings.routeMode
-        let isTun = settings.tunEnabled
+        let isTun = tun ?? settings.tunEnabled
 
         // 订阅自带规则/分组（已转换落盘）。分组与路由模式解耦：只要开了导入且有 route.json 就读；
         // 其中 groups 永远用于建组，rules/ruleSet 仅在规则模式下用于分流。

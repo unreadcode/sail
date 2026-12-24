@@ -106,7 +106,7 @@ final class SubscriptionStore {
         guard let i = subscriptions.firstIndex(where: { $0.id == id }), subscriptions[i].dialer != ref else { return }
         subscriptions[i].dialer = ref
         save()
-        if KernelRunner.shared.isRunning, selectedSubscription?.id == id {
+        if selectedSubscription?.id == id {
             await KernelRunner.shared.restartIfConfigChanged()
         }
     }
@@ -116,7 +116,7 @@ final class SubscriptionStore {
         guard subscriptions.contains(where: { $0.id == id }) else { return }
         selectedSubscriptionID = id
         saveSubSelection()
-        if KernelRunner.shared.isRunning { await KernelRunner.shared.restartIfConfigChanged() }
+        await KernelRunner.shared.restartIfConfigChanged()
     }
 
     // MARK: 动作
@@ -241,7 +241,7 @@ final class SubscriptionStore {
             }
         }
         // 当前订阅 / 前置节点所在订阅 / 被「走订阅」规则引用的订阅刷新 → 重建运行配置。
-        if KernelRunner.shared.isRunning, affectsRunningConfig(id) {
+        if affectsRunningConfig(id) {
             await KernelRunner.shared.restartIfConfigChanged()
         }
     }
@@ -350,7 +350,7 @@ final class SubscriptionStore {
         }
         save()
         // 删的是当前订阅 → 出站集合变化，重建运行配置（无订阅则回到全直连）。
-        if wasActive, KernelRunner.shared.isRunning {
+        if wasActive {
             Task { await KernelRunner.shared.restartIfConfigChanged() }
         }
     }

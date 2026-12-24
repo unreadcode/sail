@@ -7,8 +7,12 @@ enum SystemProxy {
     /// 命令交错，留下半开半关的不确定状态。全部经此队列序列化，保证每次操作整体原子、按事件顺序落定。
     nonisolated private static let queue = DispatchQueue(label: "com.sail.systemproxy")
 
+    /// app 正在退出：此后的 enable 一律忽略，防止排在退出收尾之后的后台任务又把代理设回死端口。仅在 queue 内读写。
+    nonisolated(unsafe) private static var closed = false
+
     nonisolated static func enable(host: String = "127.0.0.1", port: Int) {
         queue.sync {
+            guard !closed else { return }
             for svc in activeServices() {
                 run(["-setwebproxy", svc, host, "\(port)"])
                 run(["-setsecurewebproxy", svc, host, "\(port)"])
@@ -17,8 +21,10 @@ enum SystemProxy {
         }
     }
 
-    nonisolated static func disable() {
+    /// final=true：app 退出时调用，撤下后不再接受 enable。
+    nonisolated static func disable(final: Bool = false) {
         queue.sync {
+            if final { closed = true }
             for svc in activeServices() {
                 run(["-setwebproxystate", svc, "off"])
                 run(["-setsecurewebproxystate", svc, "off"])
