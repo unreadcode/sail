@@ -49,6 +49,7 @@ struct SubFetchResult {
     var expire: TimeInterval = 0
     var remoteName: String?
     var clashText: String?   // 原始 Clash YAML（用于导入订阅自带 rules/rule-providers）
+    var earlierUAFailed = false   // 首选 UA 请求失败、换 UA 才拿到：内容格式不代表这个订阅本来的样子
 }
 
 /// 订阅存储：增删改查 + 抓取解析 + 持久化到 <应用支持目录>/Sail/subscriptions.json。
@@ -173,6 +174,7 @@ final class SubscriptionStore {
                                      autoName: result.remoteName ?? String(localized: "订阅 \(autoNameIndex ?? idx)"),
                                      traffic: (result.upload, result.download, result.total, result.expire),
                                      clashText: result.clashText,
+                                     keepRules: result.earlierUAFailed,
                                      proxyPort: proxyPort)
             return
         } catch {
@@ -213,11 +215,15 @@ final class SubscriptionStore {
         }
     }
 
+    /// 换过链接、还没成功刷新的订阅：现有分组和规则属于旧链接，拿到新内容时要先清掉。
+    @ObservationIgnored private var staleRuleIDs: Set<UUID> = []
+
     private func applyRefreshResult(_ id: UUID,
                                     nodes: [ProxyNode],
                                     autoName: String?,
                                     traffic: (upload: Int64, download: Int64, total: Int64, expire: TimeInterval)?,
                                     clashText: String?,
+                                    keepRules: Bool = false,
                                     proxyPort: Int?) async {
         guard let i = subscriptions.firstIndex(where: { $0.id == id }) else { return }
         subscriptions[i].nodes = nodes
@@ -233,10 +239,11 @@ final class SubscriptionStore {
             subscriptions[i].name = autoName
         }
         save()
+        if staleRuleIDs.remove(id) != nil { clearSubrules(id) }
         if SettingsStore.shared.importSubscriptionRules {
             if let clashText {
                 await rebuildSubrules(id, clashText: clashText, proxyPort: proxyPort)
-            } else {
+            } else if !keepRules {   // 一次网络错误不该清掉仍可用的机场分组和规则
                 clearSubrules(id)
             }
         }
@@ -372,7 +379,7 @@ final class SubscriptionStore {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let urlChanged = !trimmedURL.isEmpty && trimmedURL != subscriptions[i].url
         if !trimmedName.isEmpty { subscriptions[i].name = trimmedName }
-        if urlChanged { subscriptions[i].url = trimmedURL }
+        if urlChanged { subscriptions[i].url = trimmedURL; staleRuleIDs.insert(id) }
         subscriptions[i].userAgent = userAgent.trimmingCharacters(in: .whitespaces)
         subscriptions[i].timeoutSec = max(5, timeoutSec)
         subscriptions[i].autoUpdate = autoUpdate
@@ -395,6 +402,7 @@ final class SubscriptionStore {
         if !custom.isEmpty { uas.append(custom) }
         for u in userAgents where !uas.contains(u) { uas.append(u) }
         var lastError: Error = KernelError.message(String(localized: "未解析到节点（暂不支持该订阅格式？）"))
+        var failed = false
         for ua in uas {
             let text: String
             let resp: HTTPURLResponse
@@ -402,10 +410,12 @@ final class SubscriptionStore {
                 (text, resp) = try await fetchText(urlString, userAgent: ua, timeoutSec: timeoutSec, proxyPort: proxyPort)
             } catch {
                 lastError = error
+                failed = true
                 continue
             }
             if let nodes = await parse(text, userAgent: ua, timeoutSec: timeoutSec, proxyPort: proxyPort), !nodes.isEmpty {
                 var result = SubFetchResult(nodes: nodes)
+                result.earlierUAFailed = failed
                 applyHeaders(resp, into: &result)
                 if ClashYAMLParser.looksLikeClash(text) { result.clashText = text }
                 return result

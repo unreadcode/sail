@@ -29,6 +29,9 @@ final class KernelRunner {
     private var process: Process?
     private var ranViaHelper = false   // 本次内核是否由特权 helper(root) 启动（TUN 模式）
     private var helperStaleChecked = false   // 本会话是否已做过 helper 过期检查（只做一次，免重复弹授权）
+    /// 规则集下载专用入站（只听本机，固定走主选择器，见 RuleSetFiles）。每次启动换端口，不能在 makeConfig 里挑：配置会每次都不同。
+    private(set) static var fetchPort = ClashAPI.freePort()
+    nonisolated static let fetchInboundTag = "sail-fetch"
     private var lastAppliedConfig: String?   // 最近一次启动所用配置（归一化 JSON）；用于「无变化跳过重启」
     private var startFailed = false          // 上次启动失败 / 连崩后已放弃自动重启：用户改了配置就该再试一次
     private var activeMixedPort = SettingsStore.defaultPort   // 当前内核实际监听的 mixed 端口（设置里的可能刚改、尚未重启生效）
@@ -125,6 +128,7 @@ final class KernelRunner {
         // clash_api 每次启动换一个新的空闲端口：避免重绑上一内核刚优雅退出、仍处 TIME_WAIT 的端口
         // （clash server 未设 SO_REUSEADDR → 重绑同端口 address already in use → FATAL），也顺带躲开别的 Clash 客户端的固定 9090。
         TrafficMonitor.apiPort = ClashAPI.freePort()
+        repeat { Self.fetchPort = ClashAPI.freePort() } while Self.fetchPort == TrafficMonitor.apiPort
 
         // 清理上次残留的孤儿内核：app 被强杀/崩溃时 terminationHandler 没跑到，
         // 旧 sing-box 仍占着 clash_api/本地端口，新内核会因端口冲突 code 1 退出。
@@ -250,6 +254,7 @@ final class KernelRunner {
             // 系统代理开关开启则接管系统代理（与 TUN 独立，可共存）
             if SettingsStore.shared.systemProxyEnabled { syncSystemProxy() }
             TrafficMonitor.shared.start()
+            RuleSetFiles.shared.sync()   // 经刚起来的内核下载自定义规则缺的规则集
         } catch {
             process = nil
             startedAt = nil
@@ -284,6 +289,9 @@ final class KernelRunner {
         return task
     }
 
+    /// 最近一次 makeConfig 里因筛选条件没建成的机场分组。
+    private var filterIssues: [String: ProxyTopology.FilterIssue] = [:]
+
     /// 生成配置并用 `sing-box check` 校验。坏节点换成占位、坏规则去掉后重来；别处的问题抛出内核给的原因。
     /// 校验本身跑不了则照常启动，不因校验工具的问题拦人。
     private func checkedConfig(tun: Bool) async throws -> (config: [String: Any], port: Int) {
@@ -298,6 +306,7 @@ final class KernelRunner {
                 throw KernelError.message(String(localized: "前置节点「\(dialer.label)」不受内核支持：\(reason)"))
             }
             let config = makeConfig(tun: tun)
+            let groupIssues = filterIssues
             let port = SettingsStore.shared.mixedPort
             let outcome = await ConfigCheck.run(config)
             var problem = Self.undefinedRuleSet(in: config)   // check 不查这一项，真正启动时才 FATAL
@@ -319,6 +328,11 @@ final class KernelRunner {
             }
             guard let (section, index, reason) = problem else {
                 try reportRejectedNodes()
+                appendLogs(groupIssues.sorted { $0.key < $1.key }.map { name, issue in
+                    issue == .noMatch
+                        ? String(localized: "[启动] ⚠️ 分组「\(name)」的筛选条件没有匹配到节点，已跳过该组和指向它的规则")
+                        : String(localized: "[启动] ⚠️ 分组「\(name)」的筛选条件无法使用，已跳过该组和指向它的规则")
+                })
                 if skippedCount > 0 {
                     errorMessage = String(localized: "已跳过 \(skippedCount) 条内核不接受的规则，详见日志")
                 }
@@ -441,7 +455,7 @@ final class KernelRunner {
     /// clash_api 端口是否已开始监听。用裸 TCP `connect()` 探测，**不走 URLSession**：
     /// 对未监听端口发 URLSession 请求会触发 CFNetwork 一整套 `nw_connection ... -1004` stderr 噪声，
     /// 而裸 socket 连接被拒只是个 errno，安静。内核进程起来到 bind 端口之间有几百 ms 延迟，故需轮询等待。
-    nonisolated private static func portListening(_ port: Int) -> Bool {
+    nonisolated static func portListening(_ port: Int) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
@@ -745,7 +759,7 @@ final class KernelRunner {
         }
     }
 
-    private func appendLogs(_ lines: [String]) {
+    func appendLogs(_ lines: [String]) {
         // 保留原始 ANSI 颜色码，展示时由日志页解析上色；复制时再剥离
         // 每行带单调递增序号 id：跨 removeFirst（封顶裁剪）仍稳定，避免日志页用数组下标当 id 导致复用错位
         for line in lines {
@@ -771,7 +785,7 @@ final class KernelRunner {
     func exportConfigData(for subscription: Subscription) throws -> Data {
         let config = makeConfig(subscription: subscription,
                                 overrides: ProxyGroupStore.shared.overrides(for: subscription.id),
-                                applyMixin: true)
+                                applyMixin: true, forExport: true)
         return try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
     }
 
@@ -793,7 +807,8 @@ final class KernelRunner {
     private func makeConfig(subscription: Subscription?,
                             overrides: [String: String],
                             applyMixin: Bool,
-                            tun: Bool? = nil) -> [String: Any] {
+                            tun: Bool? = nil,
+                            forExport: Bool = false) -> [String: Any] {
         let settings = SettingsStore.shared
         let listen = settings.allowLan ? "0.0.0.0" : "127.0.0.1"
 
@@ -826,6 +841,7 @@ final class KernelRunner {
         outbounds.append(["type": "direct", "tag": "direct"])
         let validOutboundTags = Set(outbounds.compactMap { $0["tag"] as? String })
         let hasProxy = topo.hasNodes
+        filterIssues = topo.filterIssues
         let proxyTag = topo.master   // 路由 / DNS 里「走代理」指向的主选择器 tag（无节点时为 "direct"）
         func validImportedRules(_ rules: [[String: Any]]) -> [[String: Any]] {
             rules.compactMap { rule in
@@ -998,8 +1014,13 @@ final class KernelRunner {
         // 注入用户自定义规则：放在 sniff/hijack-dns 之后、内置分流之前，优先级最高。
         // 「走代理」去向 = 主选择器 tag（proxyTag），无节点时传 nil 跳过。
         let ruleProxyTag = hasProxy ? proxyTag : nil
+        let extraSets = RuleStore.shared.ruleSetDefinitions(remoteVia: forExport ? proxyTag : nil)
+        // 引用了还没下载好的规则集的用户规则先不生效。不能靠占位「永不命中」：带 invert 的会反过来命中全部流量
+        let definedSets = Set((route["rule_set"] as? [[String: Any]] ?? []).compactMap { $0["tag"] as? String })
+        let pendingSets = Set(extraSets.filter(RuleStore.isPending).compactMap { $0["tag"] as? String }).subtracting(definedSets)
         let userRules = RuleStore.shared.singBoxRules(proxyTag: ruleProxyTag, validOutboundTags: validOutboundTags,
                                                       subscriptionTags: topo.subscriptionTags)
+            .filter { RuleStore.references(in: $0).ruleSets.isDisjoint(with: pendingSets) }
         if !userRules.isEmpty {
             var rules = (route["rules"] as? [[String: Any]]) ?? []
             let prefix = rules.prefix {
@@ -1008,9 +1029,7 @@ final class KernelRunner {
             rules.insert(contentsOf: userRules, at: prefix)
             route["rules"] = rules
         }
-        // geo 分类 + 用户远程规则集，都需要对应的远程 rule_set 定义，合并进 route.rule_set（按 tag 去重）
-        let extraSets = RuleStore.shared.geoRuleSets(proxyTag: ruleProxyTag)
-            + RuleStore.shared.customRuleSets(proxyTag: ruleProxyTag)
+        // geo 分类 + 用户规则集 URL：已下载好的本地文件，合并进 route.rule_set（按 tag 去重）
         if !extraSets.isEmpty {
             var sets = (route["rule_set"] as? [[String: Any]]) ?? []
             var tags = Set(sets.compactMap { $0["tag"] as? String })
@@ -1031,6 +1050,11 @@ final class KernelRunner {
         // 放最后且 action 为 route→direct，永不命中故不影响实际分流。
         var withProbe = (route["rules"] as? [[String: Any]]) ?? []
         withProbe.append(["process_name": ["sail-enable-process-resolve"], "action": "route", "outbound": "direct"])
+        // 下载规则集的入站：放在所有规则最前面，不受分流模式和用户规则影响
+        if hasProxy, !forExport, !extraSets.isEmpty {
+            config["inbounds"] = inbounds + [["type": "mixed", "tag": Self.fetchInboundTag, "listen": "127.0.0.1", "listen_port": Self.fetchPort]]
+            withProbe.insert(["inbound": [Self.fetchInboundTag], "action": "route", "outbound": proxyTag], at: 0)
+        }
         route["rules"] = withProbe
 
         config["route"] = route

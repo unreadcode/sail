@@ -3,8 +3,8 @@ import Foundation
 /// 把 Clash 订阅自带的 rules + rule-providers + proxy-groups 转成 sing-box 路由。
 /// - rule-provider（Clash 格式 domain/ipcidr/classical）下载后转成 sing-box rule_set 源文件(本地缓存)，
 ///   避免把成千上万条域名内联进配置(proxy.txt 就 2.6 万条)。
-/// - 每条 Clash 规则的去向按 proxy-group 的默认指向(首个 proxies 选项)递归解析为 proxy/direct/reject——
-///   Sail 无出站分组，故所有「走代理」的组都归到当前选中节点(proxy)。
+/// - 确定用不了的规则集（地址 404、mrs 等内核读不了的格式）只跳过引用它的规则，名字记进 route.json 的 `skipped`；
+///   临时下载失败则整次放弃、保留旧结果，免得路由悄悄变样。
 enum ClashRuleImport {
 
     // MARK: 对外：转换并落盘
@@ -24,7 +24,7 @@ enum ClashRuleImport {
         func outboundFor(_ target: String) -> String? {
             let t = target.trimmingCharacters(in: .whitespaces)
             if t == "DIRECT" { return "direct" }
-            if t == "REJECT" || t == "REJECT-DROP" || t == "PASS" { return nil }
+            if t == "REJECT" || t == "REJECT-DROP" { return nil }
             return t
         }
 
@@ -33,7 +33,11 @@ enum ClashRuleImport {
         var ruleSetDefs: [[String: Any]] = []
         var seenTags = Set<String>()
         var finalOutbound: String?
-        var failedRuleSets: [String] = []  // 收集下载失败的 rule-set
+        // 确定用不了的规则集。两类分开记：provider 可以恰好叫 geoip-cn
+        var skippedProviders: [String] = [], skippedGeo: [String] = []
+        func skip(_ name: String, _ list: inout [String]) { if !list.contains(name) { list.append(name) } }
+        var rejectRest = false
+        var providerTags: [String: String] = [:]   // provider 名 → rule_set tag
 
         for raw in clashRules {
             let parts = raw.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -41,52 +45,56 @@ enum ClashRuleImport {
 
             if type == "MATCH" || type == "FINAL" {
                 guard parts.count >= 2 else { continue }
-                finalOutbound = outboundFor(parts[1]) ?? "direct"   // 兜底走 reject 极少见，退直连
+                let out = outboundFor(parts[1])
+                rejectRest = out == nil   // final 必须是出站，兜底拦截用末尾的一条全匹配规则表达
+                finalOutbound = out ?? "direct"
                 continue
             }
             guard parts.count >= 3 else { continue }
+            if parts[2] == "PASS" { continue }   // PASS = 跳过本条、继续往下匹配，不是拦截
             let arg = parts[1], out = outboundFor(parts[2])
 
             switch type {
             case "RULE-SET":
-                let tag = "sub-" + sanitize(arg)
-                if !seenTags.contains(tag) {
-                    guard let prov = providers[arg], let url = prov["url"] as? String else { continue }
+                if skippedProviders.contains(arg) { continue }
+                if providerTags[arg] == nil {
+                    guard let prov = providers[arg], let url = prov["url"] as? String else { skip(arg, &skippedProviders); continue }
                     let behavior = (prov["behavior"] as? String ?? "classical").lowercased()
-                    let file = dir.appendingPathComponent("\(tag).json")
-                    let cache = cacheFile(prefix: tag, key: "source|\(behavior)|\(url)", ext: "json")
-                    guard await downloadAndConvert(url, behavior: behavior, to: file, cacheFile: cache, proxyPort: proxyPort) else {
-                        failedRuleSets.append(tag)
-                        continue
+                    let format = (prov["format"] as? String ?? "").lowercased()
+                    // 文件名带哈希：中文名 sanitize 后会撞在一起
+                    let stem = "sub-\(sanitize(arg).prefix(40))-\(fnv1a64(arg))"
+                    let file = dir.appendingPathComponent("\(stem).json")
+                    let cache = cacheFile(prefix: stem, key: "source|\(behavior)|\(format)|\(url)", ext: "json")
+                    // 旧版本的缓存（名字规则不同）：升级后首次下载不顺利时接着用
+                    let legacy = cacheFile(prefix: "sub-" + sanitize(arg), key: "source|\(behavior)|\(url)", ext: "json")
+                    if !FileManager.default.fileExists(atPath: cache.path), FileManager.default.fileExists(atPath: legacy.path) {
+                        _ = copyRuleSet(from: legacy, to: cache)
                     }
+                    switch await downloadAndConvert(url, behavior: behavior, format: format, to: file, cacheFile: cache, proxyPort: proxyPort) {
+                    case .ready: break
+                    case .unusable: skip(arg, &skippedProviders); continue
+                    case .transient: return false
+                    }
+                    // tag 尽量沿用 `sub-名字`：用户的 Mixin 会引用它，改了内核就起不来。只有撞名或过长才带哈希
+                    let plain = "sub-" + sanitize(arg)
+                    let tag = plain.count <= 100 && !seenTags.contains(plain) ? plain : stem
                     ruleSetDefs.append(["type": "local", "tag": tag, "format": "source", "path": file.lastPathComponent])
                     seenTags.insert(tag)
+                    providerTags[arg] = tag
                 }
+                guard let tag = providerTags[arg] else { continue }
                 sbRules.append(withAction(["rule_set": [tag]], out))
 
-            case "GEOIP":
-                let code = sanitize(arg.lowercased())
-                guard !code.isEmpty else { continue }
-                if isPrivateGeoIP(code) {
-                    continue
-                }
-                let tag = "geoip-\(code)"
-                guard await addGeoRuleSet(tag, kind: "geoip", into: &ruleSetDefs, seen: &seenTags, dir: dir, proxyPort: proxyPort) else {
-                    failedRuleSets.append(tag)
-                    continue
-                }
-                sbRules.append(withAction(["rule_set": [tag]], out))
-
-            case "GEOSITE":
-                let code = sanitize(arg.lowercased())
-                guard !code.isEmpty else { continue }
-                if isPrivateGeo(code) {
-                    continue
-                }
-                let tag = "geosite-\(code)"
-                guard await addGeoRuleSet(tag, kind: "geosite", into: &ruleSetDefs, seen: &seenTags, dir: dir, proxyPort: proxyPort) else {
-                    failedRuleSets.append(tag)
-                    continue
+            case "GEOIP", "GEOSITE":
+                let kind = type.lowercased(), code = arg.lowercased()
+                if kind == "geoip" ? isPrivateGeoIP(code) : isPrivateGeo(code) { continue }
+                let tag = "\(kind)-\(code)"
+                // 不合法的名字直接跳过，不能滤掉字符凑成别的分类
+                guard RuleStore.isValidGeoCode(code), !skippedGeo.contains(tag) else { skip(tag, &skippedGeo); continue }
+                switch await addGeoRuleSet(tag, kind: kind, into: &ruleSetDefs, seen: &seenTags, dir: dir, proxyPort: proxyPort) {
+                case .ready: break
+                case .unusable: skip(tag, &skippedGeo); continue
+                case .transient: return false
                 }
                 sbRules.append(withAction(["rule_set": [tag]], out))
 
@@ -97,24 +105,19 @@ enum ClashRuleImport {
             }
         }
 
-        // 如果有任何 rule-set 下载失败，视为本次 build 失败，保留旧缓存
-        // 防止部分成功的规则集替换完整的旧缓存，导致路由行为静默改变
-        guard failedRuleSets.isEmpty else {
-            return false
-        }
-
         // 出站分组定义（makeConfig 据此 + 订阅节点生成 selector/url-test 出站）。
         var groups: [[String: Any]] = []
         for g in ClashYAMLParser.proxyGroupDefs(yaml) {
-            guard let name = g["name"] as? String else { continue }
+            guard let name = ClashYAMLParser.text(g["name"]) else { continue }
             let ctype = (g["type"] as? String ?? "select").lowercased()
             var gd: [String: Any] = [
                 "tag": name,
                 // select → selector；relay（链式：按顺序逐跳）→ relay，由 ProxyTopology 展开成 detour 链；
                 // url-test/fallback/load-balance → urltest
                 "type": ctype == "select" ? "selector" : (ctype == "relay" ? "relay" : "urltest"),
-                "members": (g["proxies"] as? [Any])?.compactMap { $0 as? String } ?? [],
-                "useAll": !((g["use"] as? [Any])?.isEmpty ?? true) || (g["include-all"] as? Bool == true),
+                "members": (g["proxies"] as? [Any])?.compactMap { ClashYAMLParser.text($0) } ?? [],
+                "useAll": !((g["use"] as? [Any])?.isEmpty ?? true)
+                    || ["include-all", "include-all-proxies", "include-all-providers"].contains { g[$0] as? Bool == true },
             ]
             // use/include-all + filter / exclude-filter（正则，按节点名筛选展开的节点池）：现代机场常用
             // Clash 常见 `use:[provider] + filter:香港|HK`，Stash 常见 `include-all:true + filter`。
@@ -130,8 +133,11 @@ enum ClashRuleImport {
             groups.append(gd)
         }
 
+        if rejectRest { sbRules.append(["network": ["tcp", "udp"], "action": "reject"]) }
         var route: [String: Any] = ["rules": sbRules, "rule_set": ruleSetDefs, "groups": groups]
         if let f = finalOutbound { route["final"] = f }
+        let skipped = skippedProviders + skippedGeo.filter { !skippedProviders.contains($0) }
+        if !skipped.isEmpty { route["skipped"] = skipped }
         guard !sbRules.isEmpty || finalOutbound != nil,
               let data = try? JSONSerialization.data(withJSONObject: route) else { return false }
         try? data.write(to: dir.appendingPathComponent("route.json"), options: .atomic)
@@ -153,6 +159,13 @@ enum ClashRuleImport {
                 normalized.ruleSet,
                 obj["final"] as? String,
                 obj["groups"] as? [[String: Any]] ?? [])
+    }
+
+    /// 上次导入时确定用不了、被跳过的规则集名字（给界面提示）。
+    nonisolated static func skippedRuleSets(dir: URL) -> [String] {
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("route.json")),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        return obj["skipped"] as? [String] ?? []
     }
 
     /// 旧版本落盘的规则未校验网段 / 端口：读取时滤掉非法值，整项都非法则丢掉该规则。
@@ -193,28 +206,32 @@ enum ClashRuleImport {
         return r
     }
 
+    /// 一个规则集的准备结果：可用 / 确定用不了（跳过相关规则）/ 临时失败（放弃本次导入，保留旧结果）。
+    private enum Outcome { case ready, unusable, transient }
+
     private nonisolated static func addGeoRuleSet(_ tag: String,
                                                   kind: String,
                                                   into defs: inout [[String: Any]],
                                                   seen: inout Set<String>,
                                                   dir: URL,
-                                                  proxyPort: Int?) async -> Bool {
-        guard !seen.contains(tag) else { return true }
+                                                  proxyPort: Int?) async -> Outcome {
+        guard !seen.contains(tag) else { return .ready }
         let file = dir.appendingPathComponent("\(tag).srs")
         let url = "https://raw.githubusercontent.com/SagerNet/sing-\(kind)/rule-set/\(tag).srs"
         let cache = cacheFile(prefix: tag, key: "binary|\(url)", ext: "srs")
-        if await downloadSRS(url, to: file, cacheFile: cache, proxyPort: proxyPort) {
+        let outcome = await downloadSRS(url, to: file, cacheFile: cache, proxyPort: proxyPort)
+        if outcome == .ready {
             defs.append(["type": "local", "tag": tag, "format": "binary", "path": file.lastPathComponent])
             seen.insert(tag)
-            return true
+            return .ready
         }
         // 已有全局本地副本时兜底使用，仍避免运行期 remote rule_set 初始化导致内核 FATAL。
         if let local = GeoData.localRuleSet(tag) {
             defs.append(["type": "local", "tag": tag, "format": "binary", "path": local.path])
             seen.insert(tag)
-            return true
+            return .ready
         }
-        return false
+        return outcome
     }
 
     private nonisolated static var ruleSetCacheDir: URL {
@@ -278,42 +295,27 @@ enum ClashRuleImport {
     private nonisolated static func downloadSRS(_ urlString: String,
                                                 to file: URL,
                                                 cacheFile: URL,
-                                                proxyPort: Int?) async -> Bool {
-        guard let url = URL(string: urlString) else { return false }
-        let cfg = URLSessionConfiguration.ephemeral
-        if let port = proxyPort {
-            cfg.connectionProxyDictionary = [
-                kCFNetworkProxiesHTTPEnable as String: true,
-                kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-                kCFNetworkProxiesHTTPPort as String: port,
-                kCFNetworkProxiesHTTPSEnable as String: true,
-                kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-                kCFNetworkProxiesHTTPSPort as String: port,
-            ]
-        }
-        do {
-            let (tmp, resp) = try await URLSession(configuration: cfg).download(from: url)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  isValidSRS(tmp) else {
-                return restoreCachedSRS(cacheFile, to: file)
+                                                proxyPort: Int?) async -> Outcome {
+        switch await RuleSetFetch.get(urlString, proxyPort: proxyPort) {
+        case .ok(let data):
+            if RuleSetFetch.isSRS(data), await usable(data), (try? data.write(to: file, options: .atomic)) != nil {
+                _ = copyRuleSet(from: file, to: cacheFile)
+                return .ready
             }
-            try? FileManager.default.removeItem(at: file)
-            try FileManager.default.moveItem(at: tmp, to: file)
-            _ = copyRuleSet(from: file, to: cacheFile)
-            return true
-        } catch {
-            return restoreCachedSRS(cacheFile, to: file)
+            return restoreCachedSRS(cacheFile, to: file) ? .ready : .transient   // 200 但不是规则集：多为限速页
+        case .notFound: return restoreCachedSRS(cacheFile, to: file) ? .ready : .unusable
+        case .failed: return restoreCachedSRS(cacheFile, to: file) ? .ready : .transient
         }
     }
 
+    /// 内核能否读这份规则集（截断的下载只有它查得出来）；无从判断时放行。
+    private nonisolated static func usable(_ data: Data) async -> Bool {
+        if case .failed = await RuleSetFetch.probe(data, format: "binary") { return false }
+        return true
+    }
+
     private nonisolated static func isValidSRS(_ file: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
-        defer { try? handle.close() }
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
-              let size = attrs[.size] as? NSNumber,
-              size.intValue > 64 else { return false }
-        let magic = handle.readData(ofLength: 3)
-        return magic == Data([0x53, 0x52, 0x53])
+        (try? Data(contentsOf: file)).map(RuleSetFetch.isSRS) ?? false
     }
 
     private nonisolated static func isPrivateGeoIP(_ code: String) -> Bool {
@@ -390,31 +392,33 @@ enum ClashRuleImport {
 
     private nonisolated static func downloadAndConvert(_ urlString: String,
                                                        behavior: String,
+                                                       format: String,
                                                        to file: URL,
                                                        cacheFile: URL,
-                                                       proxyPort: Int?) async -> Bool {
-        guard let url = URL(string: urlString) else { return false }
-        let cfg = URLSessionConfiguration.ephemeral
-        if let port = proxyPort {
-            cfg.connectionProxyDictionary = [
-                kCFNetworkProxiesHTTPEnable as String: true, kCFNetworkProxiesHTTPProxy as String: "127.0.0.1", kCFNetworkProxiesHTTPPort as String: port,
-                kCFNetworkProxiesHTTPSEnable as String: true, kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1", kCFNetworkProxiesHTTPSPort as String: port,
-            ]
+                                                       proxyPort: Int?) async -> Outcome {
+        let ext = URL(string: urlString)?.pathExtension.lowercased() ?? ""
+        if format == "mrs" || (format.isEmpty && ext == "mrs") { return .unusable }   // mihomo 私有二进制格式，内核读不了
+        let data: Data
+        switch await RuleSetFetch.get(urlString, proxyPort: proxyPort) {
+        case .ok(let d): data = d
+        case .notFound: return restoreCachedSource(cacheFile, to: file) ? .ready : .unusable
+        case .failed: return restoreCachedSource(cacheFile, to: file) ? .ready : .transient
         }
-        let session = URLSession(configuration: cfg)
-        defer { session.finishTasksAndInvalidate() }   // 用完主动关连接，经 7890 时不给它留 TIME_WAIT
-        guard let (data, resp) = try? await session.data(for: URLRequest(url: url, timeoutInterval: 30)),
-              (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
-              let text = String(data: data, encoding: .utf8) else {
-            return restoreCachedSource(cacheFile, to: file)
+        guard let text = String(data: data, encoding: .utf8) else {
+            return restoreCachedSource(cacheFile, to: file) ? .ready : .unusable
         }
+        // 按内容认格式：有 `payload:` 就是 YAML（不少 .txt 其实是 YAML）；否则声明或扩展名是纯文本的按每行一条
+        let isText = format == "text" || (format.isEmpty && ["txt", "list", "conf"].contains(ext))
+        var entries = payloadEntries(text)
+        if entries.isEmpty, isText { entries = textEntries(text) }
 
         var m = Matchers()
-        for entry in payloadEntries(text) {
+        for entry in entries {
             switch behavior {
             case "domain":
                 if entry.hasPrefix("+.") { m.domainSuffix.append(String(entry.dropFirst(2))) }
                 else if entry.hasPrefix("*.") { m.domainSuffix.append(String(entry.dropFirst(2))) }
+                else if entry.hasPrefix(".") { m.domainSuffix.append(entry) }   // 只含子域名，两边写法一致
                 else { m.domain.append(entry) }
             case "ipcidr":
                 if let c = CIDR.normalized(entry) { m.ipCidr.append(c) }
@@ -426,14 +430,25 @@ enum ClashRuleImport {
         let objs = m.ruleObjects()
         guard !objs.isEmpty,
               let out = try? JSONSerialization.data(withJSONObject: ["version": 2, "rules": objs]) else {
-            return restoreCachedSource(cacheFile, to: file)
+            return restoreCachedSource(cacheFile, to: file) ? .ready : .unusable   // 内容里没有一条能用的
         }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard (try? out.write(to: file, options: .atomic)) != nil else {
-            return restoreCachedSource(cacheFile, to: file)
+            return restoreCachedSource(cacheFile, to: file) ? .ready : .transient
         }
         _ = copyRuleSet(from: file, to: cacheFile)
-        return true
+        return .ready
+    }
+
+    /// 纯文本规则集：每行一条，`#` / `//` / `;` 开头是注释；网页等不是规则的内容 → 空。
+    private nonisolated static func textEntries(_ text: String) -> [String] {
+        guard text.first(where: { !$0.isWhitespace }) != "<" else { return [] }
+        return text.split(whereSeparator: \.isNewline).compactMap { line in
+            var v = line.trimmingCharacters(in: .whitespaces)
+            if v.isEmpty || v.hasPrefix("#") || v.hasPrefix("//") || v.hasPrefix(";") { return nil }
+            if let c = v.range(of: " #") { v = String(v[..<c.lowerBound]).trimmingCharacters(in: .whitespaces) }
+            return v
+        }
     }
 
     /// 取 Clash provider 的 payload 列表项（`payload:` 下的 `- 'x'` 行；去引号）。纯行解析，足够稳。
@@ -448,8 +463,10 @@ enum ClashRuleImport {
                 continue
             }
             var v = t.dropFirst().trimmingCharacters(in: .whitespaces)
-            if (v.hasPrefix("'") && v.hasSuffix("'")) || (v.hasPrefix("\"") && v.hasSuffix("\"")), v.count >= 2 {
-                v = String(v.dropFirst().dropLast())
+            if let q = v.first, q == "'" || q == "\"" {
+                v = String(v.dropFirst().prefix { $0 != q })
+            } else if let c = v.range(of: " #") {
+                v = String(v[..<c.lowerBound]).trimmingCharacters(in: .whitespaces)
             }
             if !v.isEmpty { out.append(v) }
         }

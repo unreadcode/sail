@@ -49,13 +49,8 @@ final class ProxyGroupStore {
 
     /// 当前订阅的主选择器组名：机场自带分组 → 其 MATCH 去向组；否则合成的 "Proxy"。
     /// url-test 永远只读自动，要钉节点请切其父 selector（合成模式下即 Proxy）。
-    var masterGroupName: String {
-        guard SettingsStore.shared.importSubscriptionRules,
-              let sub = SubscriptionStore.shared.selectedSubscription,
-              let r = ClashRuleImport.importedRoute(dir: SubscriptionStore.subrulesDir(sub.id)),
-              !r.groups.isEmpty else { return ProxyTopology.masterTag }
-        return r.final ?? (r.groups.first?["tag"] as? String) ?? ProxyTopology.masterTag
-    }
+    /// 与 makeConfig 同一套拓扑算出；构建较慢，随 loadPersisted / refreshSubscriptionGroupNames 更新，不现算。
+    private(set) var masterGroupName = ProxyTopology.masterTag
 
     private init() { loadOverrides() }
 
@@ -131,19 +126,24 @@ final class ProxyGroupStore {
     func loadPersisted() {
         guard let topo = persistedTopology() else {
             if !groups.isEmpty { groups = [] }
+            masterGroupName = ProxyTopology.masterTag
             live = false; loaded = true
             return
         }
         let parsed = Self.parsePersisted(topo.groupOutbounds, protoByTag: topo.protoByTag)
         if parsed != groups { groups = parsed }
         if topo.extraGroupTags != subscriptionGroupNames { subscriptionGroupNames = topo.extraGroupTags }
+        if topo.master != masterGroupName { masterGroupName = topo.master }
         live = false; loaded = true
     }
 
-    /// 重算「走订阅」加载进来的分组名（内核运行时分组来自 clash_api，不经 loadPersisted，规则编辑打开时调用）。
+    /// 重算「走订阅」加载进来的分组名和主选择器（内核运行时分组来自 clash_api，不经 loadPersisted，规则编辑打开时调用）。
     func refreshSubscriptionGroupNames() {
-        let tags = persistedTopology()?.extraGroupTags ?? []
+        let topo = persistedTopology()
+        let tags = topo?.extraGroupTags ?? []
         if tags != subscriptionGroupNames { subscriptionGroupNames = tags }
+        let master = topo?.master ?? ProxyTopology.masterTag
+        if master != masterGroupName { masterGroupName = master }
     }
 
     /// 按持久化数据离线构建拓扑（与 makeConfig 同参）；无当前订阅或无节点 → nil。
@@ -248,7 +248,9 @@ final class ProxyGroupStore {
         if let i = groups.firstIndex(where: { $0.id == group.id }) {
             groups[i].now = member                               // 立即反映
         }
-        if live { _ = await Self.put(port: port, group: group.name, name: member) }   // 运行时即时切，无需重启
+        if live, await Self.put(port: port, group: group.name, name: member) {   // 运行时即时切，无需重启
+            RuleSetFiles.shared.sync()   // 之前可能是节点不通才没下载成，换了节点马上再试
+        }
         await refresh()
     }
 

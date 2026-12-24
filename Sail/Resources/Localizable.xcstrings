@@ -7355,28 +7355,6 @@
         }
       }
     },
-    "分类名只能包含字母、数字和 -" : {
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Category names may only contain letters, digits and -"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "分类名只能包含字母、数字和 -"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "分類名只能包含字母、數字和 -"
-          }
-        }
-      }
-    },
     "端口格式无效：%@" : {
       "localizations" : {
         "en" : {
@@ -9771,6 +9749,226 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "🆕 發現新版本 v%@，點擊更新"
+          }
+        }
+      }
+    },
+    "分类名只能包含字母、数字和 - _ ! @" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Category names can only contain letters, digits and - _ ! @"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分类名只能包含字母、数字和 - _ ! @"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分類名只能包含字母、數字和 - _ ! @"
+          }
+        }
+      }
+    },
+    "地址不存在（HTTP %lld），请检查名称或网址" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Address not found (HTTP %lld). Check the name or URL"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "地址不存在（HTTP %lld），请检查名称或网址"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "地址不存在（HTTP %lld），請檢查名稱或網址"
+          }
+        }
+      }
+    },
+    "[启动] ⚠️ 规则集 %@ 下载失败，相关规则暂不生效：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[Start] ⚠️ Rule set %@ failed to download; its rules are inactive for now: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[启动] ⚠️ 规则集 %@ 下载失败，相关规则暂不生效：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[啓動] ⚠️ 規則集 %@ 下載失敗，相關規則暫不生效：%@"
+          }
+        }
+      }
+    },
+    "返回内容不是有效的规则集" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The response is not a valid rule set"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "返回内容不是有效的规则集"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "返回內容不是有效的規則集"
+          }
+        }
+      }
+    },
+    "内核不接受这个规则集：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The kernel rejected this rule set: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内核不接受这个规则集：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "內核不接受這個規則集：%@"
+          }
+        }
+      }
+    },
+    "[启动] ⚠️ 分组「%@」的筛选条件没有匹配到节点，已跳过该组和指向它的规则" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[Start] ⚠️ The filter of group “%@” matched no nodes; the group and rules pointing to it were skipped"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[启动] ⚠️ 分组「%@」的筛选条件没有匹配到节点，已跳过该组和指向它的规则"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[啓動] ⚠️ 分組「%@」的篩選條件沒有匹配到節點，已跳過該組和指向它的規則"
+          }
+        }
+      }
+    },
+    "[启动] ⚠️ 分组「%@」的筛选条件无法使用，已跳过该组和指向它的规则" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[Start] ⚠️ The filter of group “%@” cannot be used; the group and rules pointing to it were skipped"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[启动] ⚠️ 分组「%@」的筛选条件无法使用，已跳过该组和指向它的规则"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[啓動] ⚠️ 分組「%@」的篩選條件無法使用，已跳過該組和指向它的規則"
+          }
+        }
+      }
+    },
+    "有 %lld 个规则集无法使用，相关规则已跳过：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unusable rule sets: %lld. Their rules were skipped: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有 %lld 个规则集无法使用，相关规则已跳过：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有 %lld 個規則集無法使用，相關規則已跳過：%@"
+          }
+        }
+      }
+    },
+    "正在下载规则集，完成后生效" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Downloading rule set; takes effect when done"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在下载规则集，完成后生效"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在下載規則集，完成後生效"
+          }
+        }
+      }
+    },
+    "暂不生效，规则集下载失败：%@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inactive: rule set download failed: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂不生效，规则集下载失败：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暫不生效，規則集下載失敗：%@"
           }
         }
       }

@@ -363,6 +363,10 @@ private struct SubscriptionRulesView: View {
         return ClashRuleImport.importedRoute(dir: SubscriptionStore.subrulesDir(sub.id))
     }
 
+    private var skipped: [String] {
+        subscriptions.selectedSubscription.map { ClashRuleImport.skippedRuleSets(dir: SubscriptionStore.subrulesDir($0.id)) } ?? []
+    }
+
     private var rows: [SubRule] {
         guard let imported else { return [] }
         return imported.rules.map(Self.describeRule)
@@ -398,6 +402,14 @@ private struct SubscriptionRulesView: View {
                 // 只要已选择订阅且开启导入，就始终显示 header（包含刷新按钮）
                 VStack(spacing: 0) {
                     header
+                    if !skipped.isEmpty {
+                        Text("有 \(skipped.count) 个规则集无法使用，相关规则已跳过：\(skipped.joined(separator: ", "))")
+                            .font(.caption).foregroundStyle(.orange)
+                            .lineLimit(2).truncationMode(.tail)
+                            .help(skipped.joined(separator: "\n"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, RuleListMetrics.interactiveContentPadding).padding(.bottom, 8)
+                    }
                     Divider()
                     if imported == nil {
                         // 缓存不存在或已清空，显示空状态（刷新按钮仍在 header 中可用）
@@ -634,6 +646,7 @@ private struct EffectiveRulesView: View {
             }
             return EffRule(kind: kind, value: displayValue(value, for: kind), rawValue: value, target: target)
         }
+        .filter { !($0.kind == "inbound" && $0.rawValue.contains(KernelRunner.fetchInboundTag)) }   // 内部用，不是分流规则
     }
 
     nonisolated private static func displayValue(_ value: String, for kind: String) -> String {
@@ -705,6 +718,15 @@ private struct NativeRuleRow: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if rule.enabled, let set = RuleStore.ruleSetSource(rule), let state = RuleSetFiles.shared.states[set.tag] {
+                    Group {
+                        switch state {
+                        case .downloading: Text("正在下载规则集，完成后生效")
+                        case .failed(let reason): Text("暂不生效，规则集下载失败：\(reason)")
+                        }
+                    }
+                    .font(.system(size: 10.5)).foregroundStyle(.orange).lineLimit(2)
+                }
             }
             Spacer(minLength: 8)
             Text(displayTarget)

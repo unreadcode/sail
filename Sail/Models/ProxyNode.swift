@@ -132,11 +132,11 @@ enum ShareLinkParser {
     nonisolated private static func parseShadowsocks(_ link: String) -> ProxyNode? {
         var rest = String(link.dropFirst("ss://".count))
         let name = popFragment(&rest)
-        // 查询参数：SIP003 plugin（obfs / v2ray-plugin 等）暂不支持。
-        // 带 plugin 的节点若砍掉参数照常生成，会得到一个必然连不上的「坏节点」——宁可丢弃，避免误导。
+        // SIP003：plugin=名字;选项。内核没有的插件由启动前校验换成占位并告知用户，别砍掉参数得到必然连不上的节点。
+        var plugin: [String] = []
         if let q = rest.firstIndex(of: "?") {
             let query = parseQuery(String(rest[rest.index(after: q)...]))
-            if let plugin = query["plugin"], !plugin.isEmpty { return nil }
+            plugin = (query["plugin"] ?? "").split(separator: ";", maxSplits: 1).map(String.init)
             rest = String(rest[..<q])
         }
 
@@ -163,11 +163,15 @@ enum ShareLinkParser {
         }
         guard !host.isEmpty, port > 0, !method.isEmpty else { return nil }
 
-        let outbound: [String: Any] = [
+        var outbound: [String: Any] = [
             "type": "shadowsocks", "tag": name,
             "server": host, "server_port": port,
             "method": method, "password": password,
         ]
+        if let name = plugin.first {
+            outbound["plugin"] = ["obfs", "simple-obfs"].contains(name) ? "obfs-local" : name
+            if plugin.count > 1 { outbound["plugin_opts"] = plugin[1] }
+        }
         return node(name: name, type: "shadowsocks", server: host, port: port, outbound: outbound)
     }
 
@@ -251,7 +255,7 @@ enum ShareLinkParser {
     // MARK: - hysteria2 / hy2
 
     nonisolated private static func parseHysteria2(_ link: String, scheme: String) -> ProxyNode? {
-        guard let p = parseUserHostQuery(link, scheme: scheme) else { return nil }
+        guard let p = parseUserHostQuery(link, scheme: scheme, hopping: true) else { return nil }
         let q = p.query
         var t: [String: Any] = ["enabled": true]
         let sni = q["sni"] ?? q["peer"] ?? ""
@@ -267,6 +271,7 @@ enum ShareLinkParser {
         if let obfs = q["obfs"], !obfs.isEmpty {
             o["obfs"] = ["type": obfs, "password": q["obfs-password"] ?? q["obfs_password"] ?? ""]
         }
+        if let hop = p.hop ?? PortHopping(q["mport"] ?? "") { o["server_ports"] = hop.ranges }
         return node(name: p.name, type: "hysteria2", server: p.host, port: p.port, outbound: o)
     }
 
@@ -318,7 +323,9 @@ enum ShareLinkParser {
     // MARK: - 通用构件
 
     /// 解析 `scheme user@host:port?query#name` 形式。返回的 user 已做百分号解码，调用方不要再解一次。
-    nonisolated private static func parseUserHostQuery(_ link: String, scheme: String) -> (user: String, host: String, port: Int, query: [String: String], name: String)? {
+    /// hopping：hysteria2 的端口可以是 `443,20000-30000`，也可以省略（默认 443）。
+    nonisolated private static func parseUserHostQuery(_ link: String, scheme: String, hopping: Bool = false)
+        -> (user: String, host: String, port: Int, query: [String: String], name: String, hop: PortHopping?)? {
         var rest = String(link.dropFirst(scheme.count))
         let name = popFragment(&rest)
         var query: [String: String] = [:]
@@ -328,8 +335,15 @@ enum ShareLinkParser {
         }
         guard let at = rest.lastIndex(of: "@") else { return nil }
         let user = percentDecoded(String(rest[..<at]))
-        guard let hp = splitHostPort(String(rest[rest.index(after: at)...])) else { return nil }
-        return (user, hp.0, hp.1, query, name)
+        let authority = String(rest[rest.index(after: at)...])
+        if hopping {
+            guard let (host, portText) = splitAuthority(authority) else { return nil }
+            let hop = PortHopping(portText ?? "")
+            guard let port = hop?.first ?? Int(portText ?? "443") else { return nil }
+            return (user, host, port, query, name, hop)
+        }
+        guard let hp = splitHostPort(authority) else { return nil }
+        return (user, hp.0, hp.1, query, name, nil)
     }
 
     nonisolated private static func transport(net: String, path: String, host: String, type: String) -> [String: Any]? {
@@ -346,8 +360,16 @@ enum ShareLinkParser {
             if !host.isEmpty { t["host"] = [host] }
             if !path.isEmpty { t["path"] = path }
             return t
+        case "httpupgrade":
+            var t: [String: Any] = ["type": "httpupgrade"]
+            if !path.isEmpty { t["path"] = path }
+            if !host.isEmpty { t["host"] = host }
+            return t
+        case "", "tcp", "raw", "none", "original":   // original：trojan-go 链接里的「无传输层」
+            return nil // 无 transport
         default:
-            return nil // tcp / 空 → 无 transport
+            // 内核没有的传输方式（xhttp、kcp 等）：原样写进去由启动前校验换成占位，别冒充 TCP
+            return ["type": net.lowercased()]
         }
     }
 
@@ -384,17 +406,22 @@ enum ShareLinkParser {
     }
 
     nonisolated private static func splitHostPort(_ s: String) -> (String, Int)? {
+        guard let (host, portText) = splitAuthority(s), let port = portText.flatMap({ Int($0) }) else { return nil }
+        return (host, port)
+    }
+
+    /// `host:port` → 主机与端口原文（没写端口 → nil）。标准写法里 `?` 之前可以有 `/`，从它开始不属于主机部分。
+    nonisolated private static func splitAuthority(_ text: String) -> (String, String?)? {
+        let s = String(text.prefix { $0 != "/" })
         // IPv6 字面量：[2001:db8::1]:443 —— 不能用 lastIndex(of: ":") 切，会把地址里的冒号当分隔符。
         if s.hasPrefix("["), let close = s.firstIndex(of: "]") {
             let host = String(s[s.index(after: s.startIndex)..<close])
             let after = s[s.index(after: close)...]
-            guard after.hasPrefix(":"), let port = Int(after.dropFirst()) else { return nil }
-            return (host, port)
+            if after.isEmpty { return (host, nil) }
+            return after.hasPrefix(":") ? (host, String(after.dropFirst())) : nil
         }
-        guard let colon = s.lastIndex(of: ":") else { return nil }
-        let host = String(s[..<colon])
-        guard let port = Int(s[s.index(after: colon)...]) else { return nil }
-        return (host, port)
+        guard let colon = s.lastIndex(of: ":") else { return (s, nil) }
+        return (String(s[..<colon]), String(s[s.index(after: colon)...]))
     }
 
     nonisolated private static func parseQuery(_ s: String) -> [String: String] {
@@ -410,7 +437,7 @@ enum ShareLinkParser {
 
     /// 宽松 base64 解码（补齐 padding、支持 URL-safe）；失败返回 nil。
     nonisolated private static func decodeBase64(_ s: String) -> String? {
-        var str = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        var str = String(s.filter { !$0.isWhitespace })   // 有的机场按 76 列折行
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         let pad = str.count % 4

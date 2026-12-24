@@ -54,44 +54,46 @@ enum ProxyTopology {
     nonisolated private static let regexCacheLock = NSLock()
     nonisolated private static let regexCacheMaxSize = 50
 
-    /// 验证正则模式复杂度，防止 ReDoS 攻击
+    /// 拒绝可能灾难性回溯的模式：反向引用，以及「内含无界量词的组再被无界重复」如 `(a+)+`、`((a+)?)*`。
+    /// `(\d+)?` 只出现至多一次，是地区筛选模板里的常见写法，不算。
     nonisolated private static func isRegexSafe(_ pattern: String) -> Bool {
-        // 1. 拒绝反向引用（极高 ReDoS 风险）
-        // 反向引用会导致回溯复杂度指数级增长，如 (a*)\\1+
-        if pattern.contains("\\1") || pattern.contains("\\2") ||
-           pattern.contains("\\3") || pattern.contains("\\4") {
-            return false
+        guard pattern.count <= 1024 else { return false }
+        let p = Array(pattern)
+        /// i 处的量词是否无界（`*` `+` `{n,}`）；`{n}` / `{n,m}` 作用在组上时也按无界算（outer）。
+        func unbounded(_ i: Int, outer: Bool = false) -> Bool {
+            guard i < p.count else { return false }
+            if p[i] == "*" || p[i] == "+" { return true }
+            guard p[i] == "{", let end = p[i...].firstIndex(of: "}") else { return false }
+            return outer || p[end - 1] == ","
         }
-
-        // 2. 增强嵌套量词检测（ReDoS 的主要来源）
-        let nestedPatterns = [
-            #"\([^)]*[+*?]\)[+*?{]"#,        // 捕获组后量词: (a+)+
-            #"\(\?:[^)]*[+*?]\)[+*?{]"#,     // 非捕获组后量词: (?:a+)+
-            #"\|[^)]*[+*?]\)[+*?{]"#,        // 交替分支内量词: (a|b+)+
-        ]
-        for patternStr in nestedPatterns {
-            if let re = try? NSRegularExpression(pattern: patternStr),
-               re.firstMatch(in: pattern, range: NSRange(pattern.startIndex..., in: pattern)) != nil {
-                return false
+        var stack = [false]   // 每层括号内是否已有无界量词
+        var i = 0
+        while i < p.count {
+            switch p[i] {
+            case "\\":
+                if i + 1 < p.count, let d = p[i + 1].wholeNumberValue, d > 0 { return false }
+                i += 1
+            case "[":   // 字符类里的符号都是字面量
+                i += 1
+                while i < p.count, p[i] != "]" { i += p[i] == "\\" ? 2 : 1 }
+            case "(": stack.append(false)
+            case ")":
+                guard stack.count > 1 else { return false }
+                let inner = stack.removeLast(), repeated = unbounded(i + 1, outer: true)
+                if inner, repeated { return false }
+                if inner || repeated { stack[stack.count - 1] = true }
+            default:
+                if unbounded(i) { stack[stack.count - 1] = true }
             }
+            i += 1
         }
-
-        // 3. 允许 Clash/Stash 常见的地区筛选 + 排除订阅信息正则；过长模式仍拒绝。
-        if pattern.count > 1024 {
-            return false
-        }
-
-        // 4. 拒绝超过 3 层嵌套的括号（复杂度指标）
-        var depth = 0, maxDepth = 0
-        for ch in pattern {
-            if ch == "(" { depth += 1; maxDepth = max(maxDepth, depth) }
-            else if ch == ")" { depth -= 1 }
-        }
-        if maxDepth > 3 {
-            return false
-        }
-
         return true
+    }
+
+    /// 节点名是否命中。名字封顶 256 字符，限制最坏情况的匹配时间。
+    nonisolated private static func matches(_ re: NSRegularExpression, _ name: String) -> Bool {
+        let text = String(name.prefix(256))
+        return re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
     /// 从 LRU 链表中移除节点
@@ -162,7 +164,8 @@ enum ProxyTopology {
             return cached
         }
 
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        // 与 mihomo 一致区分大小写（否则 `US` 会选中 Russia、Australia）；要忽略大小写的模式自己带 (?i)
+        guard let re = try? NSRegularExpression(pattern: pattern) else {
             return nil
         }
 
@@ -178,6 +181,8 @@ enum ProxyTopology {
         return re
     }
 
+    enum FilterIssue { case unsupported, noMatch }
+
     struct Result {
         /// 节点出站 + 组出站（不含 direct，调用方自行追加）。
         var outbounds: [[String: Any]]
@@ -189,6 +194,8 @@ enum ProxyTopology {
         var protoByTag: [String: String]
         /// 成员 tag → 本订阅节点（离线整组测速用）。
         var nodeByTag: [String: ProxyNode] = [:]
+        /// 因筛选条件没建成的机场分组 → 原因（给日志用）。
+        var filterIssues: [String: FilterIssue] = [:]
         /// 是否有节点（hasProxy）。
         var hasNodes: Bool
         /// 「走订阅」规则用：订阅 ID → 该订阅分组 tag（当前订阅 → 主选择器）。
@@ -223,8 +230,10 @@ enum ProxyTopology {
                                   healthCheckURL: String = SettingsStore.defaultLatencyTestURL) -> Result {
         // tag 重复会让内核起不来。组彼此重名或叫 `direct` → 只留可用的第一个；节点与组重名 → 节点加序号让位
         // （成员引用本就是组名优先）。Proxy / Auto 只在要合成默认组时才占用，机场分组下叫这名字的节点保持原 tag。
-        var reserved: Set<String> = [SpecialOutbound.direct]
-        let importedGroups = importedGroups.filter { g in (g["tag"] as? String).map { reserved.insert($0).inserted } ?? false }
+        var reserved: Set<String> = [SpecialOutbound.direct, SpecialOutbound.reject]
+        let importedGroups = importedGroups.filter { g in
+            (g["tag"] as? String).map { reserved.insert($0).inserted } ?? false
+        }
         if importedGroups.isEmpty { reserved.formUnion([masterTag, autoTag]) }
         let taggedNodes = tagged(nodes, reserved: reserved)
         var (nodeOuts, nameToTag) = nodeOutbounds(taggedNodes, rejected: rejected)
@@ -246,11 +255,13 @@ enum ProxyTopology {
 
         var groupOuts: [[String: Any]]
         var relayOuts: [[String: Any]] = []
+        var filterIssues: [String: FilterIssue] = [:]
+        var masters: [String] = []
         var master: String
         if !importedGroups.isEmpty {
             var nodeByTag: [String: [String: Any]] = [:]
             for o in nodeOuts { if let t = o["tag"] as? String { nodeByTag[t] = o } }
-            (groupOuts, relayOuts) = groupAndRelayOutbounds(importedGroups, allNodeTags: nodeTags, nameToTag: nameToTag,
+            (groupOuts, relayOuts, filterIssues, masters) = groupAndRelayOutbounds(importedGroups, allNodeTags: nodeTags, nameToTag: nameToTag,
                                                             nodeOutboundsByTag: nodeByTag,
                                                             overrides: overrides, healthCheckURL: healthCheckURL)
             if groupOuts.isEmpty {
@@ -262,10 +273,11 @@ enum ProxyTopology {
                                               blocked: blocked, master: proxyName, auto: autoName)
                 master = importedFinal.flatMap { relayTags.contains($0) ? $0 : nil } ?? proxyName
             } else {
-                // master 必须指向实际存在的组：优先用 importedFinal（若存在），否则用第一个实际输出的组。
-                // relay 链也算（MATCH 可直接指向 relay 组）。
+                // master 必须指向实际存在的组：优先用 importedFinal（若存在），relay 链也算（MATCH 可直接指向 relay 组）。
+                // 否则（MATCH 是 DIRECT 等）用第一个能走到节点的组：拦截组、直连组排在前面时不能拿来当「走代理」的去向。
                 let actualGroupTags = Set((groupOuts + relayOuts).compactMap { $0["tag"] as? String })
                 master = importedFinal.flatMap { actualGroupTags.contains($0) ? $0 : nil }
+                    ?? masters.first
                     ?? groupOuts.first?["tag"] as? String
                     ?? masterTag
             }
@@ -311,9 +323,13 @@ enum ProxyTopology {
             }
             if patched { sanitizeDetours(&chainOuts, groups: groupOuts) }
         }
-        return Result(outbounds: chainOuts + groupOuts, master: master,
+        // REJECT 成员对应的拦截出站，有组用到才加
+        let rejectOuts = groupOuts.contains { ($0["outbounds"] as? [String] ?? []).contains(SpecialOutbound.reject) }
+            ? [placeholder(tag: SpecialOutbound.reject)] : []
+        return Result(outbounds: chainOuts + rejectOuts + groupOuts, master: master,
                       groupOutbounds: groupOuts, protoByTag: protoByTag,
-                      nodeByTag: Dictionary(uniqueKeysWithValues: taggedNodes.map { ($0.tag, $0.node) }), hasNodes: true,
+                      nodeByTag: Dictionary(uniqueKeysWithValues: taggedNodes.map { ($0.tag, $0.node) }),
+                      filterIssues: filterIssues, hasNodes: true,
                       subscriptionTags: subscriptionTags, extraGroupTags: extraGroupTags)
     }
 
@@ -599,10 +615,11 @@ enum ProxyTopology {
                                                    nodeOutboundsByTag: [String: [String: Any]] = [:],
                                                    overrides: [String: String] = [:],
                                                    healthCheckURL: String = SettingsStore.defaultLatencyTestURL)
-        -> (groups: [[String: Any]], relays: [[String: Any]]) {
+        -> (groups: [[String: Any]], relays: [[String: Any]], filterIssues: [String: FilterIssue], masters: [String]) {
         let groupTags = Set(groups.compactMap { $0["tag"] as? String })
         var outs: [[String: Any]] = []
         var skippedGroups: Set<String> = []  // 记录被跳过的组
+        var filterIssues: [String: FilterIssue] = [:]
         var relays: [String: (head: String, outbounds: [[String: Any]])] = [:]
         var relayOrder: [String] = []
         let usedTags = Set(allNodeTags).union(groupTags)
@@ -611,6 +628,7 @@ enum ProxyTopology {
         let declared = Dictionary(groups.compactMap { g in (g["tag"] as? String).map { ($0, (g["members"] as? [String]) ?? []) } },
                                   uniquingKeysWith: { a, _ in a })
         func isProxy(_ name: String) -> Bool {
+            if SpecialOutbound.isReject(name) { return false }
             var stack = [name], seen = Set<String>()
             while let cur = stack.popLast() {
                 if cur.uppercased() == "DIRECT" { return false }
@@ -626,30 +644,34 @@ enum ProxyTopology {
             let declaredMembers = (g["members"] as? [String]) ?? []
             let hasFilter = g["filter"] != nil || g["excludeFilter"] != nil
             let shouldExpandNodePool = (g["useAll"] as? Bool) == true || (hasFilter && declaredMembers.isEmpty)
+            // 声明的成员在前、展开的节点池在后（与 mihomo 一致）：默认成员是首个，顺序反了 `[DIRECT, …] + include-all` 会变成走节点
+            for name in declaredMembers {
+                if groupTags.contains(name), name != tag { members.append(name) }          // 嵌套组（与自己同名的是节点）；先于内置名判断
+                else if name.uppercased() == "DIRECT" { members.append(SpecialOutbound.direct) }
+                else if SpecialOutbound.isReject(name) { members.append(SpecialOutbound.reject) }
+                else if SpecialOutbound.isBlocked(name) { continue }
+                else if let t = nameToTag[name] { members.append(t) }          // 节点名
+            }
             if shouldExpandNodePool {
                 // filter / exclude-filter（正则按节点名 = tag 筛选 use 展开的节点池）。
                 var pool = allNodeTags
-                if let f = g["filter"] as? String {
-                    guard let re = cachedRegex(f) else {
-                        skippedGroups.insert(tag)
-                        continue
+                // 反引号分隔多个模式（mihomo 写法）：filter 按模式顺序逐个取，exclude-filter 命中任一就排除
+                func patterns(_ key: String) -> [NSRegularExpression]? {
+                    var out: [NSRegularExpression] = []
+                    for p in ((g[key] as? String) ?? "").split(separator: "`") {
+                        guard let re = cachedRegex(String(p)) else { return nil }
+                        out.append(re)
                     }
-                    pool = pool.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }
+                    return out
                 }
-                if let ex = g["excludeFilter"] as? String {
-                    guard let re = cachedRegex(ex) else {
-                        skippedGroups.insert(tag)
-                        continue
-                    }
-                    pool = pool.filter { re.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) == nil }
+                guard let include = patterns("filter"), let exclude = patterns("excludeFilter") else {
+                    skippedGroups.insert(tag)
+                    filterIssues[tag] = .unsupported
+                    continue
                 }
+                if !include.isEmpty { pool = include.flatMap { re in pool.filter { matches(re, $0) } } }
+                pool.removeAll { name in exclude.contains { matches($0, name) } }
                 members += pool
-            }
-            for name in declaredMembers {
-                if name.uppercased() == "DIRECT" { members.append(SpecialOutbound.direct) }
-                else if SpecialOutbound.isBlocked(name) { continue }
-                else if groupTags.contains(name), name != tag { members.append(name) }      // 嵌套组（与自己同名的是节点）
-                else if let t = nameToTag[name] { members.append(t) }          // 节点名
             }
             // 去重保序
             members = orderedUnique(members)
@@ -667,11 +689,19 @@ enum ProxyTopology {
                 }
                 continue
             }
+            // 自动测速组选不出 REJECT（永远测不通），去掉；只有 REJECT 的组保留它，照样拦截
+            if type == "urltest", members != [SpecialOutbound.reject] { members.removeAll { $0 == SpecialOutbound.reject } }
+            // 只写了 PASS 等 Sail 不支持的特殊去向：跳过该组，不能兜底成全部节点
+            if members.isEmpty, !declaredMembers.isEmpty, declaredMembers.allSatisfy(SpecialOutbound.isBlocked) {
+                skippedGroups.insert(tag)
+                continue
+            }
             // 空组兜底：有过滤器且筛选为空时跳过该组（避免静默回退直连），
             // 否则兜底为全部节点（无节点时才用 direct）。
             if members.isEmpty {
                 if hasFilter && shouldExpandNodePool {
                     skippedGroups.insert(tag)
+                    filterIssues[tag] = .noMatch
                     continue
                 }
                 members = allNodeTags.isEmpty ? ["direct"] : allNodeTags
@@ -699,6 +729,9 @@ enum ProxyTopology {
         // 清理所有组对被跳过组的引用；父组被清空时也跳过，继续向上传播。
         var changed = true
         var iterations = 0
+        let firstMembers = Dictionary(outs.compactMap { o in (o["tag"] as? String).map { ($0, (o["outbounds"] as? [String])?.first ?? "") } },
+                                      uniquingKeysWith: { a, _ in a })
+        var shrunk: Set<String> = []   // 少了成员的组
         let maxIterations = outs.count + 10  // 最多迭代次数 = 初始组数 + 安全边界
         while changed && iterations < maxIterations {
             iterations += 1
@@ -712,6 +745,7 @@ enum ProxyTopology {
             for i in outs.indices.reversed() {
                 guard let tag = outs[i]["tag"] as? String,
                       var members = outs[i]["outbounds"] as? [String] else { continue }
+                let before = members.count
                 members.removeAll { skippedGroups.contains($0) }
                 if members.isEmpty {
                     skippedGroups.insert(tag)
@@ -719,14 +753,57 @@ enum ProxyTopology {
                     changed = true
                     continue
                 }
+                guard members.count < before else { continue }
+                shrunk.insert(tag)
                 outs[i]["outbounds"] = members
-                if outs[i]["type"] as? String == "selector",
-                   let def = outs[i]["default"] as? String,
-                   !members.contains(def) {
-                    outs[i]["default"] = defaultMember(members, override: nil, blocked: blocked, isProxy: isProxy)
-                }
             }
         }
+
+        // 少了成员的组重新定默认项。原则：原本走代理的流量不能悄悄直连；找不到能走到节点的成员就改为拦截。
+        // 判断不看用户当前的选择：手动切一下某个组，不该让它的上级组或主选择器换掉。
+        let final = Dictionary(outs.compactMap { o in (o["tag"] as? String).map { ($0, o) } }, uniquingKeysWith: { a, _ in a })
+        var known: [String: Bool] = [:]
+        /// 经这个成员默认能否走到可用的节点。
+        func works(_ name: String) -> Bool {
+            if let k = known[name] { return k }
+            known[name] = false   // 成环
+            let result: Bool
+            if let g = final[name] {
+                let members = g["outbounds"] as? [String] ?? []
+                if g["type"] as? String == "selector" {
+                    result = defaultWithoutOverride(name, members).map(works) ?? false
+                } else {
+                    let usable = shrunk.contains(name) ? members.filter(works) : members
+                    result = usable.contains(where: works) && !usable.contains(SpecialOutbound.direct)
+                }
+            } else {
+                result = name != SpecialOutbound.direct && name != SpecialOutbound.reject && !blocked.contains(name)
+            }
+            known[name] = result
+            return result
+        }
+        func defaultWithoutOverride(_ tag: String, _ members: [String]) -> String? {
+            if shrunk.contains(tag), let first = firstMembers[tag], !members.contains(first) { return members.first(where: works) }
+            return defaultMember(members, override: nil, blocked: blocked, isProxy: isProxy)
+        }
+        for i in outs.indices {
+            guard let tag = outs[i]["tag"] as? String, shrunk.contains(tag),
+                  var members = outs[i]["outbounds"] as? [String] else { continue }
+            if outs[i]["type"] as? String == "selector" {
+                guard let def = outs[i]["default"] as? String, !members.contains(def) else { continue }
+                let substitute = members.first(where: works)
+                if substitute == nil, !members.contains(SpecialOutbound.reject) { members.insert(SpecialOutbound.reject, at: 0) }
+                outs[i]["default"] = substitute ?? SpecialOutbound.reject
+            } else {
+                members = members.filter(works)   // 自动测速组留着直连的话，测速必是直连胜出
+                if members.isEmpty { members = [SpecialOutbound.reject] }
+            }
+            outs[i]["outbounds"] = members
+        }
+        // 可作主选择器的组：默认就走到节点的在前，其次是有成员能走到节点的
+        let tags = outs.compactMap { $0["tag"] as? String }
+        let leading = tags.filter(works)
+        let reachable = tags.filter { !leading.contains($0) && (final[$0]?["outbounds"] as? [String] ?? []).contains(where: works) }
 
         // 如果达到最大迭代次数，可能存在循环依赖（理论上不应发生）
         // 此处静默处理，避免阻塞订阅刷新
@@ -736,6 +813,6 @@ enum ProxyTopology {
         }
 
         let relayOuts = relayOrder.compactMap { relays[$0] }.flatMap(\.outbounds)
-        return (outs, relayOuts)
+        return (outs, relayOuts, filterIssues, leading + reachable)
     }
 }

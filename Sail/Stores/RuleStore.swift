@@ -268,7 +268,7 @@ final class RuleStore {
             let bad = CIDR.invalidItems(in: v)
             return bad.isEmpty ? nil : String(localized: "无效的 IP / 网段：\(bad.prefix(3).joined(separator: ", "))")
         case .geosite, .geoip:
-            return isValidGeoCode(v.lowercased()) ? nil : String(localized: "分类名只能包含字母、数字和 -")
+            return isValidGeoCode(v.lowercased()) ? nil : String(localized: "分类名只能包含字母、数字和 - _ ! @")
         case .port:
             let bad = splitList(v).filter { let (p, r) = parsePorts($0); return p.isEmpty && r.isEmpty }
             return bad.isEmpty ? nil : String(localized: "端口格式无效：\(bad.prefix(3).joined(separator: ", "))")
@@ -315,10 +315,10 @@ final class RuleStore {
         return config
     }
 
-    /// geo 分类码合法字符：小写字母 / 数字 / 连字符（如 cn、google、category-ads-all）。
+    /// geo 分类码合法字符：小写字母 / 数字 / `-_!@`（如 cn、category-ads-all、geolocation-!cn、google@cn）。
     /// 非法字符（空格、斜杠、`..` 等）会拼出畸形 rule_set tag 或 URL，让整份 sing-box 配置启动失败、所有规则连带失效，故直接跳过。
-    private static func isValidGeoCode(_ v: String) -> Bool {
-        !v.isEmpty && v.allSatisfy { $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-") }
+    nonisolated static func isValidGeoCode(_ v: String) -> Bool {
+        !v.isEmpty && v.allSatisfy { $0.isASCII && ($0.isLowercase || $0.isNumber || "-_!@".contains($0)) }
     }
 
     /// 逗号分隔 → 去空去重的字符串数组。
@@ -347,48 +347,43 @@ final class RuleStore {
         return (Array(Set(ports)).sorted(), Array(Set(ranges)).sorted())
     }
 
-    /// geo 规则用到的远程 rule_set 定义（去重）；下载走主选择器（无代理则直连）。
-    func geoRuleSets(proxyTag: String?) -> [[String: Any]] {
-        let detour = proxyTag ?? "direct"
+    /// 启用的规则需要的规则集文件（去重），由 RuleSetFiles 负责下载。
+    var ruleSetSources: [RuleSetFiles.Source] {
         var seen = Set<String>()
-        var out: [[String: Any]] = []
-        for r in rules where r.enabled && r.match.isGeo {
-            if r.action == .proxy && proxyTag == nil { continue }
-            let v = r.value.trimmingCharacters(in: .whitespaces).lowercased()
-            guard Self.isValidGeoCode(v) else { continue }
-            let tag: String, url: String
-            if r.match == .geosite {
-                tag = "geosite-\(v)"
-                url = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-\(v).srs"
-            } else {
-                tag = "geoip-\(v)"
-                url = "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-\(v).srs"
-            }
-            guard seen.insert(tag).inserted else { continue }
-            // 本地优先：已内置/已下载到本地的分类（如 geosite-category-ads-all、geo*-cn）用 local，免去启动远程下载（避免节点不通时内核起不来）
-            if let local = GeoData.localRuleSet(tag) {
-                out.append(["type": "local", "tag": tag, "format": "binary", "path": local.path])
-            } else {
-                out.append(["type": "remote", "tag": tag, "format": "binary", "url": url, "download_detour": detour])
-            }
-        }
-        return out
+        return rules.filter(\.enabled).compactMap(Self.ruleSetSource).filter { seen.insert($0.tag).inserted }
     }
 
-    /// 用户自定义远程规则集（ruleSetURL）需要的 rule_set 定义（去重）；下载走主选择器（无代理则直连）。
-    func customRuleSets(proxyTag: String?) -> [[String: Any]] {
-        let detour = proxyTag ?? "direct"
-        var seen = Set<String>()
-        var out: [[String: Any]] = []
-        for r in rules where r.enabled && r.match == .ruleSetURL {
-            if r.action == .proxy && proxyTag == nil { continue }
-            guard let url = Self.normalizedURL(r.value), let tag = Self.ruleSetTag(url) else { continue }
-            guard seen.insert(tag).inserted else { continue }
-            // .json 用 source 格式，其余（.srs 等）按 binary
-            let format = url.lowercased().hasSuffix(".json") ? "source" : "binary"
-            out.append(["type": "remote", "tag": tag, "format": format, "url": url, "download_detour": detour])
+    /// 规则对应的规则集；不是规则集类规则，或分类名 / 网址无效 → nil。
+    static func ruleSetSource(_ rule: RoutingRule) -> RuleSetFiles.Source? {
+        switch rule.match {
+        case .geosite, .geoip:
+            let code = rule.value.trimmingCharacters(in: .whitespaces).lowercased()
+            guard isValidGeoCode(code) else { return nil }
+            let kind = rule.match == .geosite ? "geosite" : "geoip"
+            return .init(tag: "\(kind)-\(code)",
+                         url: "https://raw.githubusercontent.com/SagerNet/sing-\(kind)/rule-set/\(kind)-\(code).srs")
+        case .ruleSetURL:
+            guard let url = normalizedURL(rule.value), let tag = ruleSetTag(url) else { return nil }
+            return .init(tag: tag, url: url)
+        default: return nil
         }
-        return out
+    }
+
+    /// 没下载好的规则集的占位（永不命中；内核不接受空集）。引用它的用户规则由 makeConfig 去掉，
+    /// 但 Mixin 也可能引用这个 tag，未定义会让内核起不来，而内核不起来文件就永远下载不了。
+    static func isPending(_ set: [String: Any]) -> Bool { set["type"] as? String == "inline" }
+
+    /// 规则集定义。remoteVia 非 nil = 导出给别的设备用：写成网址，下载走该出站（本机路径在那边不存在）。
+    func ruleSetDefinitions(remoteVia detour: String? = nil) -> [[String: Any]] {
+        ruleSetSources.map { s in
+            let local = RuleSetFiles.local(s.tag)
+            if let detour {
+                let format = local?.format ?? (s.url.lowercased().hasSuffix(".json") ? "source" : "binary")
+                return ["type": "remote", "tag": s.tag, "format": format, "url": s.url, "download_detour": detour]
+            }
+            return local.map { ["type": "local", "tag": s.tag, "format": $0.format, "path": $0.url.path] }
+                ?? ["type": "inline", "tag": s.tag, "rules": [["domain": ["sail-pending.invalid"]]]]
+        }
     }
 
     /// 由 URL 生成稳定且合法的 rule_set tag（FNV-1a-32 → "user-<hex>"），
@@ -410,7 +405,10 @@ final class RuleStore {
 
     private func persistAndApply() {
         save()
-        Task { await KernelRunner.shared.restartIfConfigChanged() }
+        Task {
+            await KernelRunner.shared.restartIfConfigChanged()
+            RuleSetFiles.shared.sync(retryInvalid: true)
+        }
     }
 
     private func load() {
