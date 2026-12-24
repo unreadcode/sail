@@ -41,8 +41,11 @@ final class LatencyTester {
                 let interval = max(10, SettingsStore.shared.latencyIntervalSec)
                 try? await Task.sleep(for: .seconds(interval))
                 guard !Task.isCancelled, let self else { break }
-                let nodes = SubscriptionStore.shared.selectedSubscription?.nodes ?? []
-                if !nodes.isEmpty, !self.running { await self.testAll(nodes) }
+                if KernelRunner.shared.isRunning {
+                    await ProxyGroupStore.shared.testMaster()   // 经运行中的内核测，结果直接出现在分组列表里
+                } else if !self.running, let nodes = SubscriptionStore.shared.selectedSubscription?.nodes, !nodes.isEmpty {
+                    await self.testAll(nodes)
+                }
             }
         }
     }
@@ -90,10 +93,14 @@ final class LatencyTester {
         }
         let cfgURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("sail-latency-\(UUID().uuidString).json")
-        do { try data.write(to: cfgURL) } catch { markTimeout(nodes); return }
-        defer { try? FileManager.default.removeItem(at: cfgURL) }
-
         let proc = Process()
+        current = (proc, cfgURL)
+        defer {
+            try? FileManager.default.removeItem(at: cfgURL)
+            current = nil
+        }
+        do { try data.write(to: cfgURL) } catch { markTimeout(nodes); return }
+
         proc.executableURL = KernelPaths.binary
         proc.arguments = ["run", "-c", cfgURL.path]
         proc.standardOutput = Pipe()
@@ -129,6 +136,28 @@ final class LatencyTester {
                 schedule()
             }
         }
+    }
+
+    // MARK: 收尾
+
+    private var current: (proc: Process, cfg: URL)?
+
+    /// app 退出：挂起的测速任务不会再恢复，临时内核和它的配置（含节点密码）得在这里清掉。
+    func terminateForAppExit() {
+        guard let current else { return }
+        if current.proc.isRunning { kill(current.proc.processIdentifier, SIGKILL); current.proc.waitUntilExit() }
+        try? FileManager.default.removeItem(at: current.cfg)
+    }
+
+    /// 清掉上次崩溃 / 被强杀时遗留的临时内核与配置。仅在启动时、第一次测速之前调用。
+    nonisolated static func cleanLeftovers() {
+        let dir = FileManager.default.temporaryDirectory
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        p.arguments = ["-f", dir.appendingPathComponent("sail-latency-").path]
+        if (try? p.run()) != nil { p.waitUntilExit() }
+        for f in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        where f.lastPathComponent.hasPrefix("sail-latency-") { try? FileManager.default.removeItem(at: f) }
     }
 
     private func markTimeout(_ nodes: [ProxyNode]) {

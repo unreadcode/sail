@@ -14,6 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # 版本号没跟着 tag 改就发版，用户会被反复提示更新、装完还是旧版本
+      - name: 核对 tag 与 MARKETING_VERSION
+        run: |
+          V="$(sed -n 's/.*MARKETING_VERSION = \(.*\);/\1/p' Sail.xcodeproj/project.pbxproj | sort -u)"
+          [ "$V" = "${GITHUB_REF_NAME#v}" ] || { echo "::error::tag $GITHUB_REF_NAME 与 MARKETING_VERSION 不一致：" $V; exit 1; }
+
       - name: 选择最新 Xcode
         run: |
           XC="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)"

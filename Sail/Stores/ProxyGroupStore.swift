@@ -89,6 +89,14 @@ final class ProxyGroupStore {
         return URLSession(configuration: cfg)
     }()
 
+    /// 测速单独用一个会话：不通的节点会占着连接直到超时，不能让切换节点、列表刷新跟着排队。
+    nonisolated private static let delaySession: URLSession = {
+        let cfg = session.configuration
+        cfg.httpMaximumConnectionsPerHost = 16
+        return URLSession(configuration: cfg)
+    }()
+    nonisolated private static let delayConcurrency = 8
+
     // MARK: 拉取
 
     func refresh() async {
@@ -130,7 +138,19 @@ final class ProxyGroupStore {
             live = false; loaded = true
             return
         }
-        let parsed = Self.parsePersisted(topo.groupOutbounds, protoByTag: topo.protoByTag)
+        var parsed = Self.parsePersisted(topo.groupOutbounds, protoByTag: topo.protoByTag)
+        // 带上临时实例测出的延迟：离线列表每 2 秒重建一次，不带就一闪而过
+        var delays: [String: Int?] = [:]
+        for (tag, node) in topo.nodeByTag {
+            if case .ok(let ms) = LatencyTester.shared.result(for: node) { delays[tag] = ms }
+        }
+        if !delays.isEmpty {
+            let mappings = parsed.map { Self.leafNamesByTopMember(for: $0, in: parsed) }
+            for gi in parsed.indices {
+                let best = Self.aggregate(results: delays, by: mappings[gi])
+                for mi in parsed[gi].members.indices { parsed[gi].members[mi].delay = best[parsed[gi].members[mi].name] ?? nil }
+            }
+        }
         if parsed != groups { groups = parsed }
         if topo.extraGroupTags != subscriptionGroupNames { subscriptionGroupNames = topo.extraGroupTags }
         if topo.master != masterGroupName { masterGroupName = topo.master }
@@ -248,10 +268,23 @@ final class ProxyGroupStore {
         if let i = groups.firstIndex(where: { $0.id == group.id }) {
             groups[i].now = member                               // 立即反映
         }
-        if live, await Self.put(port: port, group: group.name, name: member) {   // 运行时即时切，无需重启
-            RuleSetFiles.shared.sync()   // 之前可能是节点不通才没下载成，换了节点马上再试
-        }
+        if KernelRunner.shared.runState != .stopped { await applyLive(group.name, member) }   // 运行时即时切，无需重启
         await refresh()
+    }
+
+    /// 把选择切到运行中的内核。几次都不成就重启内核套用：选择已经保存，不能界面和实际不一致。
+    private func applyLive(_ group: String, _ member: String) async {
+        for attempt in 0..<3 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(500)) }
+            guard overrides[group] == member else { return }   // 期间又选了别的
+            guard KernelRunner.shared.isRunning else { break } // 正在启停：排到启动完成后再比对配置
+            if await Self.put(port: port, group: group, name: member) {
+                KernelRunner.shared.noteHotSwitch(group: group, member: member)
+                RuleSetFiles.shared.sync()   // 之前可能是节点不通才没下载成，换了节点马上再试
+                return
+            }
+        }
+        await KernelRunner.shared.restartIfConfigChanged()
     }
 
     nonisolated private static func put(port: Int, group: String, name: String) async -> Bool {
@@ -268,6 +301,14 @@ final class ProxyGroupStore {
 
     // MARK: 整组测速
 
+    /// 自动延迟检查：测主选择器组（覆盖当前订阅的可用节点）。
+    func testMaster() async {
+        await refresh()   // 还没打开过分组页时列表是空的
+        refreshSubscriptionGroupNames()
+        guard let group = groups.first(where: { $0.name == masterGroupName }) else { return }
+        await testGroup(group)
+    }
+
     func testGroup(_ group: Group) async {
         guard !testing.contains(group.name) else { return }
         testing.insert(group.name)
@@ -278,14 +319,20 @@ final class ProxyGroupStore {
 
         let timeout = SettingsStore.shared.latencyTimeoutMs
         let testURL = SettingsStore.shared.latencyTestURL
-        let namesByMember = leafNamesByTopMember(for: group)
+        let namesByMember = Self.leafNamesByTopMember(for: group, in: groups)
         let names = namesByMember.flatMap(\.leaves).uniqued()
         guard !names.isEmpty else { return }
         let port = self.port
         let results: [String: Int?] = await withTaskGroup(of: (String, Int?).self) { tg in
-            for n in names { tg.addTask { (n, await Self.delayBest(port: port, name: n, testURL: testURL, timeoutMs: timeout)) } }
+            // 限并发：请求的超时从发出算起，一次全发出去，排在后面的好节点会在队列里就超时
+            var rest = names.makeIterator()
+            func next() {
+                guard let n = rest.next() else { return }
+                tg.addTask { (n, await Self.delayBest(port: port, name: n, testURL: testURL, timeoutMs: timeout)) }
+            }
+            for _ in 0..<Self.delayConcurrency { next() }
             var acc: [String: Int?] = [:]
-            for await r in tg { acc[r.0] = r.1 }
+            for await r in tg { acc[r.0] = r.1; next() }
             return acc
         }
         applyDelayResults(for: group.name, leafResults: results, mapping: namesByMember)
@@ -297,7 +344,7 @@ final class ProxyGroupStore {
     /// 冷路径（独立临时 sing-box 实例测、与主内核无关），完成后把延迟聚合写回当前组成员。
     private func testGroupOffline(_ group: Group) async {
         guard let tagToNode = persistedTopology()?.nodeByTag else { return }
-        let namesByMember = leafNamesByTopMember(for: group)
+        let namesByMember = Self.leafNamesByTopMember(for: group, in: groups)
         let leafTags = namesByMember.flatMap(\.leaves).uniqued()
         let pairs = leafTags.compactMap { tag -> (tag: String, node: ProxyNode)? in
             guard let node = tagToNode[tag] else { return nil }
@@ -324,7 +371,7 @@ final class ProxyGroupStore {
     ) {
         // 先用聚合延迟更新目标组的顶层成员（嵌套组显示其所有叶子节点的最小延迟）
         if let gi = groups.firstIndex(where: { $0.id == groupName }) {
-            let aggregated = aggregate(results: results, by: namesByMember)
+            let aggregated = Self.aggregate(results: results, by: namesByMember)
             for mi in groups[gi].members.indices {
                 let name = groups[gi].members[mi].name
                 guard aggregated.keys.contains(name) else { continue }
@@ -346,7 +393,7 @@ final class ProxyGroupStore {
         }
     }
 
-    private func leafNamesByTopMember(for group: Group) -> [(top: String, leaves: [String])] {
+    private static func leafNamesByTopMember(for group: Group, in groups: [Group]) -> [(top: String, leaves: [String])] {
         let byName = Dictionary(groups.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         func leaves(from member: Member, visiting: Set<String>) -> [String] {
             if member.isGroup, let nested = byName[member.name] {
@@ -362,14 +409,14 @@ final class ProxyGroupStore {
         }
     }
 
-    private func aggregate(results: [String: Int?], by mapping: [(top: String, leaves: [String])]) -> [String: Int?] {
-        Dictionary(uniqueKeysWithValues: mapping.map { item in
+    private static func aggregate(results: [String: Int?], by mapping: [(top: String, leaves: [String])]) -> [String: Int?] {
+        Dictionary(mapping.map { item in
             let values = item.leaves.compactMap { leaf -> Int? in
                 guard let result = results[leaf] else { return nil }
                 return result
             }
             return (item.top, values.min())
-        })
+        }, uniquingKeysWith: { a, _ in a })
     }
 
     /// 连测 3 次取最小（与单节点/离线一致）：首发常含冷启动握手，取最小更接近真实延迟。超时即止。
@@ -387,7 +434,7 @@ final class ProxyGroupStore {
         let urlEnc = testURL.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? testURL
         guard let url = URL(string: "http://127.0.0.1:\(port)/proxies/\(enc)/delay?timeout=\(timeoutMs)&url=\(urlEnc)") else { return nil }
         let req = ClashAPI.request(url, timeout: Double(timeoutMs) / 1000 + 3)
-        guard let (data, resp) = try? await session.data(for: req),
+        guard let (data, resp) = try? await delaySession.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let ms = obj["delay"] as? Int else { return nil }

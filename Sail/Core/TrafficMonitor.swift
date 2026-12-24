@@ -167,7 +167,7 @@ final class TrafficMonitor {
     func resetStats() {
         byDomain = [:]; byProcess = [:]; byNetwork = [:]; byChain = [:]
         processPaths = [:]
-        lastConnBytes = [:]
+        // lastConnBytes 要留着：清掉的话，未关闭的连接下一帧会把累计字节整个重新计入
     }
 
     private static func add(_ dict: inout [String: Usage], _ key: String, _ up: Double, _ down: Double) {

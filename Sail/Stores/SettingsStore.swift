@@ -697,7 +697,7 @@ final class SettingsStore {
         tunEnabled = p.app.tunEnabled
     }
 
-    /// 原子写入：写临时文件 → rename，避免写到一半损坏。
+    /// 原子写入：任何时刻被杀，磁盘上都是完整的旧文件或新文件。
     private func save() {
         var p = Persisted()
         p.app = .init(mixedPort: mixedPort, allowLan: allowLan, silentStart: silentStart,
@@ -720,12 +720,7 @@ final class SettingsStore {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(p)
-            let tmp = fileURL.appendingPathExtension("tmp")
-            try data.write(to: tmp)
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-                try FileManager.default.removeItem(at: fileURL)
-            }
-            try FileManager.default.moveItem(at: tmp, to: fileURL)
+            try data.write(to: fileURL, options: .atomic)
         } catch {
             // 落盘失败时尽力而为，不阻断使用
         }

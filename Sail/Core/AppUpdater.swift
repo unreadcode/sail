@@ -78,6 +78,20 @@ final class AppUpdater {
         defer { checking = false }
         do { latest = try await Self.fetchLatest() }
         catch { lastError = (error as? KernelError)?.description ?? error.localizedDescription }
+        reportFailedInstall()
+    }
+
+    private static let pendingKey = "pendingUpdateVersion"
+
+    /// 上次「下载并安装」后重开的仍是旧版本：换包没成功（脚本已换回旧版），告诉用户。
+    private func reportFailedInstall() {
+        guard let pending = UserDefaults.standard.string(forKey: Self.pendingKey) else { return }
+        let failed = Self.compareVersions(pending, current) > 0
+        if failed, latest == nil { return }   // 没拿到版本信息，窗口没内容可显示，下次再说
+        UserDefaults.standard.removeObject(forKey: Self.pendingKey)
+        guard failed else { return }
+        showUpdateWindow()
+        installError = String(localized: "上次更新没有完成，已恢复原来的版本")
     }
 
     /// 一键下载并安装：在更新窗口底部显示「下载进度 → 解压 → 即将重启」，完成后自动重启。无 zip 资产则退回浏览器。
@@ -91,6 +105,7 @@ final class AppUpdater {
         installPhase = .downloading; downloadProgress = 0; downloadedBytes = 0; totalBytes = 0
         showUpdateWindow()   // 幂等：窗口通常已由「查看更新 / NEW 角标」打开，进度就显示在它底部
         do {
+            try Self.checkReplaceable()
             // 1) 下载（带进度回调，可取消）
             var req = URLRequest(url: url, timeoutInterval: 300)
             req.setValue("Sail", forHTTPHeaderField: "User-Agent")
@@ -108,6 +123,7 @@ final class AppUpdater {
             try await Self.extractVerifyStage(zipAt: zip)
             // 3) 即将重启：退出本进程，助手脚本接管换包并重新打开
             installPhase = .restarting
+            UserDefaults.standard.set(latest.version, forKey: Self.pendingKey)
             try? await Task.sleep(for: .milliseconds(500))   // 让小窗显示「即将重启」
             NSApp.terminate(nil)
         } catch {
@@ -198,12 +214,38 @@ final class AppUpdater {
 
     // MARK: - 解压 + 验签 + 布置换包助手（下载已单独完成）
 
-    nonisolated private static func extractVerifyStage(zipAt zip: URL) async throws {
-        let installPath = Bundle.main.bundlePath
-        let parent = (installPath as NSString).deletingLastPathComponent
-        guard FileManager.default.isWritableFile(atPath: parent) else {
+    /// 下载前先确认换得了包：所在目录可写，且现有 app 归当前用户（别的账户装的能改名却删不掉）。
+    nonisolated private static func checkReplaceable() throws {
+        let app = Bundle.main.bundlePath
+        let parent = (app as NSString).deletingLastPathComponent
+        let fm = FileManager.default
+        guard fm.isWritableFile(atPath: parent) else {
             throw KernelError.message(String(localized: "无法写入 \(parent)，请把 Sail 拖到「应用程序」后再更新"))
         }
+        guard fm.isWritableFile(atPath: app), fm.isWritableFile(atPath: app + "/Contents") else {
+            throw KernelError.message(String(localized: "没有权限替换 \(app)（可能由其他用户安装），请下载安装包手动更新"))
+        }
+    }
+
+    /// 换包脚本：新版先完整放到旁边，再靠两次改名顶替；任何一步失败都换回旧版。无论成败最后都重新打开。
+    nonisolated static func swapScript(pid: Int32, newApp: String, target: String, work: String) -> String {
+        """
+        #!/bin/sh
+        SRC=\(shq(newApp)); DST=\(shq(target)); WORK=\(shq(work))
+        NEW="${DST%/*}/.${DST##*/}.new"; OLD="${DST%/*}/.${DST##*/}.old"
+        while kill -0 \(pid) 2>/dev/null; do sleep 0.3; done
+        rm -rf "$NEW" "$OLD"
+        if [ ! -e "$OLD" ] && ditto "$SRC" "$NEW" && mv "$DST" "$OLD"; then
+          mv "$NEW" "$DST" || mv "$OLD" "$DST"
+        fi
+        if [ -e "$DST" ]; then rm -rf "$NEW" "$OLD"; fi
+        open "$DST"
+        rm -rf "$WORK"
+        """
+    }
+
+    nonisolated private static func extractVerifyStage(zipAt zip: URL) async throws {
+        let installPath = Bundle.main.bundlePath
         let fm = FileManager.default
         let work = zip.deletingLastPathComponent()
         let extract = work.appendingPathComponent("extract")
@@ -215,14 +257,7 @@ final class AppUpdater {
 
         // 助手脚本：等本进程退出 → 换包 → 重开（脱离本进程，app 退出后仍在跑）
         let pid = ProcessInfo.processInfo.processIdentifier
-        let script = """
-        #!/bin/sh
-        while kill -0 \(pid) 2>/dev/null; do sleep 0.3; done
-        rm -rf \(shq(installPath))
-        mv \(shq(newApp.path)) \(shq(installPath))
-        open \(shq(installPath))
-        rm -rf \(shq(work.path))
-        """
+        let script = swapScript(pid: pid, newApp: newApp.path, target: installPath, work: work.path)
         let sh = work.appendingPathComponent("swap.sh")
         try script.write(to: sh, atomically: true, encoding: .utf8)
         let p = Process()

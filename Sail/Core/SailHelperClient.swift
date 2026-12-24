@@ -56,6 +56,10 @@ enum SailHelperClient {
         guard fd >= 0 else { return nil }
         defer { close(fd) }   // FD 必关，所有退出路径
 
+        // helper 中途断开（请求过大、崩溃）时 write 返回错误，而不是用 SIGPIPE 杀掉整个 app
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let cap = MemoryLayout.size(ofValue: addr.sun_path)

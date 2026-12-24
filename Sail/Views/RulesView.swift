@@ -28,6 +28,7 @@ struct RulesView: View {
 /// 我的规则：用户手动维护的分流规则（域名/IP → 代理/直连/拦截）。
 private struct CustomRulesPane: View {
     @State private var store = RuleStore.shared
+    @State private var settings = SettingsStore.shared
     @State private var editing: RoutingRule?
     @State private var adding = false
     @State private var search = ""
@@ -63,22 +64,33 @@ private struct CustomRulesPane: View {
                         }
                             .help("添加规则")
                     }
+                    if settings.routeMode != .rule {
+                        Text("当前是「\(settings.routeMode.label)」模式，规则不生效；切到规则模式后恢复")
+                            .font(.caption).foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, RuleListMetrics.interactiveContentPadding).padding(.bottom, 8)
+                    }
                     Divider()
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(filtered) { rule in
                                 NativeRuleRow(
                                     rule: rule,
-                                    isDragging: draggingRuleID == rule.id,
+                                    isDragging: draggingRuleID == rule.id && dropTargetID != nil,   // 松手在列表外时收不到通知，只在列表内拖动时变淡
                                     isDropTarget: dropTargetID == rule.id && draggingRuleID != rule.id,
                                     onDragStart: {
                                         draggingRuleID = rule.id
-                                        return NSItemProvider(object: rule.id.uuidString as NSString)
+                                        let item = NSItemProvider()
+                                        item.registerDataRepresentation(forTypeIdentifier: UTType.sailRule.identifier, visibility: .all) { done in
+                                            done(Data(), nil)
+                                            return nil
+                                        }
+                                        return item
                                     },
                                     onEdit: { editing = rule }
                                 )
                                 .onDrop(
-                                    of: [UTType.text],
+                                    of: [.sailRule],
                                     delegate: RuleListDropDelegate(
                                         targetID: rule.id,
                                         visibleIDs: filtered.map(\.id),
@@ -347,8 +359,8 @@ private struct SubscriptionRulesView: View {
     @State private var settings = SettingsStore.shared
     @State private var search = ""
 
-    private struct SubRule: Identifiable {
-        let id = UUID()
+    private nonisolated struct SubRule: Identifiable {
+        var id = 0   // 规则序号：重新读取后仍能对上
         let kind: String
         let value: String
         let rawValue: String
@@ -357,22 +369,34 @@ private struct SubscriptionRulesView: View {
         var targetLabel: String { ruleTargetLabel(target) }
     }
 
-    private var imported: (rules: [[String: Any]], ruleSet: [[String: Any]], final: String?, groups: [[String: Any]])? {
-        guard settings.importSubscriptionRules,
-              let sub = subscriptions.selectedSubscription else { return nil }
-        return ClashRuleImport.importedRoute(dir: SubscriptionStore.subrulesDir(sub.id))
+    /// 导入缓存读一次存着：上万条规则时，每画一行都重读文件会让滚动、搜索卡住。nil = 没有缓存。
+    @State private var rows: [SubRule]?
+    @State private var skipped: [String] = []
+
+    /// 变了就重读。含 busy：updatedAt 在规则重建完成之前就更新了。
+    private struct LoadKey: Equatable { var id: UUID?; var updated: Date?; var busy: Bool; var on: Bool }
+    private var loadKey: LoadKey {
+        LoadKey(id: currentSubscription?.id, updated: currentSubscription?.updatedAt, busy: refreshing, on: settings.importSubscriptionRules)
     }
 
-    private var skipped: [String] {
-        subscriptions.selectedSubscription.map { ClashRuleImport.skippedRuleSets(dir: SubscriptionStore.subrulesDir($0.id)) } ?? []
+    private func load() async {
+        guard settings.importSubscriptionRules, let id = currentSubscription?.id else { rows = nil; skipped = []; return }
+        let dir = SubscriptionStore.subrulesDir(id)
+        let loaded = await Task.detached(priority: .userInitiated) {
+            (ClashRuleImport.importedRoute(dir: dir)?.rules.enumerated().map { i, rule in
+                var row = Self.describeRule(rule)
+                row.id = i
+                return row
+            }, ClashRuleImport.skippedRuleSets(dir: dir))
+        }.value
+        guard !Task.isCancelled else { return }
+        (rows, skipped) = loaded
+        ready = true
     }
-
-    private var rows: [SubRule] {
-        guard let imported else { return [] }
-        return imported.rules.map(Self.describeRule)
-    }
+    @State private var ready = false
 
     private var filtered: [SubRule] {
+        let rows = rows ?? []
         guard !search.isEmpty else { return rows }
         return rows.filter {
             $0.kind.localizedCaseInsensitiveContains(search)
@@ -400,8 +424,9 @@ private struct SubscriptionRulesView: View {
                 ruleListPlaceholder("未选择订阅", "选择一个 Clash/Stash 订阅后查看其导入规则", system: "tray")
             } else {
                 // 只要已选择订阅且开启导入，就始终显示 header（包含刷新按钮）
+                let items = filtered   // 每次重绘只筛一遍
                 VStack(spacing: 0) {
-                    header
+                    header(count: items.count)
                     if !skipped.isEmpty {
                         Text("有 \(skipped.count) 个规则集无法使用，相关规则已跳过：\(skipped.joined(separator: ", "))")
                             .font(.caption).foregroundStyle(.orange)
@@ -411,24 +436,27 @@ private struct SubscriptionRulesView: View {
                             .padding(.horizontal, RuleListMetrics.interactiveContentPadding).padding(.bottom, 8)
                     }
                     Divider()
-                    if imported == nil {
+                    if !ready {
+                        Spacer()
+                    } else if rows == nil {
                         // 缓存不存在或已清空，显示空状态（刷新按钮仍在 header 中可用）
                         ruleListPlaceholder("暂无订阅规则", "刷新当前订阅后会生成导入规则缓存", system: "arrow.triangle.branch")
-                    } else if rows.isEmpty {
+                    } else if rows?.isEmpty == true {
                         // 缓存存在但无规则
                         ruleListPlaceholder("暂无订阅规则", "当前订阅没有可展示的 rules", system: "tray")
                     } else {
-                        list
+                        list(items)
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: loadKey) { await load() }
     }
 
-    private var header: some View {
+    private func header(count: Int) -> some View {
         RuleListHeader(
-            count: filtered.count,
+            count: count,
             summary: "从当前订阅导入，只读。",
             searchPlaceholder: "搜索规则",
             search: $search
@@ -452,17 +480,17 @@ private struct SubscriptionRulesView: View {
         }
     }
 
-    private var list: some View {
+    private func list(_ items: [SubRule]) -> some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, r in
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, r in
                     RuleListRow(
                         title: r.value.isEmpty ? r.kindLabel : r.value,
                         subtitle: r.value.isEmpty ? String(localized: "规则") : r.kindLabel,
                         target: r.targetLabel,
                         targetColor: ruleTargetColor(r.target)
                     )
-                    if idx < filtered.count - 1 {
+                    if idx < items.count - 1 {
                         RuleListDivider()
                     }
                 }
@@ -773,6 +801,11 @@ private struct NativeRuleRow: View {
         .onHover { hovering = $0 }
         .onTapGesture(count: 2) { onEdit() }   // 双击编辑；日常也可用悬停出现的铅笔按钮
     }
+}
+
+private extension UTType {
+    /// 规则行拖拽专用类型（Info.plist 里声明）：用文本类型的话，从别处拖来的文字也会被当成在排序。
+    static let sailRule = UTType(exportedAs: "com.unreadcode.Sail.rule")
 }
 
 private struct RuleListDropDelegate: DropDelegate {

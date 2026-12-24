@@ -93,21 +93,26 @@ final class SubscriptionStore {
         let ids = RuleStore.shared.referencedSubscriptionIDs
         return subscriptions
             .filter { ids.contains($0.id) && $0.id != current && !$0.nodes.isEmpty }
-            .map { ProxyTopology.ExtraSubscription(id: $0.id, name: $0.name, nodes: $0.nodes) }
+            .map { ProxyTopology.ExtraSubscription(id: $0.id, name: $0.name, nodes: $0.nodes, dialer: dialerNode(for: $0)) }
     }
 
-    /// 该订阅是否影响当前运行配置：当前订阅、当前订阅的前置节点所在订阅、或被「走订阅」规则引用。
+    /// 参与当前运行配置的订阅：当前订阅 + 被「走订阅」规则引用的。
+    private var activeSubscriptions: [Subscription] {
+        let ids = RuleStore.shared.referencedSubscriptionIDs.union([selectedSubscription?.id].compactMap { $0 })
+        return subscriptions.filter { ids.contains($0.id) }
+    }
+
+    /// 该订阅是否影响当前运行配置：自己参与其中，或提供了其中某个订阅的前置节点。
     private func affectsRunningConfig(_ id: UUID) -> Bool {
-        selectedSubscription?.id == id || selectedSubscription?.dialer?.subscriptionID == id
-            || RuleStore.shared.referencedSubscriptionIDs.contains(id)
+        activeSubscriptions.contains { $0.id == id || $0.dialer?.subscriptionID == id }
     }
 
-    /// 设置 / 清除订阅的前置代理；改的是当前订阅则重建运行配置。
+    /// 设置 / 清除订阅的前置代理；改的是正在使用的订阅则重建运行配置。
     func setDialer(_ id: UUID, _ ref: DialerRef?) async {
         guard let i = subscriptions.firstIndex(where: { $0.id == id }), subscriptions[i].dialer != ref else { return }
         subscriptions[i].dialer = ref
         save()
-        if selectedSubscription?.id == id {
+        if activeSubscriptions.contains(where: { $0.id == id }) {
             await KernelRunner.shared.restartIfConfigChanged()
         }
     }
@@ -154,6 +159,27 @@ final class SubscriptionStore {
         await refresh(sub.id)
     }
 
+    /// 每个订阅最近一次刷新的序号：换链接时旧链接的请求可能还在路上，晚到的结果不能覆盖新的。
+    @ObservationIgnored private var refreshGen: [UUID: Int] = [:]
+    /// 上次尝试刷新的时间（无论成败，只在内存里）：失败的订阅据此降低自动重试频率。
+    @ObservationIgnored private var lastAttempt: [UUID: Date] = [:]
+
+    private func beginRefresh(_ id: UUID) -> Int {
+        let gen = (refreshGen[id] ?? 0) + 1
+        refreshGen[id] = gen
+        lastAttempt[id] = Date()
+        busyIDs.insert(id)
+        return gen
+    }
+
+    private func endRefresh(_ id: UUID, _ gen: Int) {
+        if refreshGen[id] == gen { busyIDs.remove(id) }
+    }
+
+    private func isCurrent(_ id: UUID, _ gen: Int) -> Bool {
+        refreshGen[id] == gen && subscriptions.contains { $0.id == id }
+    }
+
     func refresh(_ id: UUID, autoNameIndex: Int? = nil, viaProxy: Bool = false) async {
         guard let idx = subscriptions.firstIndex(where: { $0.id == id }) else { return }
         if let path = subscriptions[idx].localFilePath {
@@ -165,11 +191,11 @@ final class SubscriptionStore {
         let timeout = subscriptions[idx].timeoutSec
         // 「更新(代理)」：经本地混合端口拉取（直连被墙时可用，需内核在运行）
         let proxyPort = (viaProxy && KernelRunner.shared.isRunning) ? SettingsStore.shared.mixedPort : nil
-        busyIDs.insert(id)
-        defer { busyIDs.remove(id) }
+        let gen = beginRefresh(id)
+        defer { endRefresh(id, gen) }
         do {
             let result = try await Self.fetchNodes(from: url, userAgent: ua, timeoutSec: timeout, proxyPort: proxyPort)
-            await applyRefreshResult(id,
+            await applyRefreshResult(id, gen: gen,
                                      nodes: result.nodes,
                                      autoName: result.remoteName ?? String(localized: "订阅 \(autoNameIndex ?? idx)"),
                                      traffic: (result.upload, result.download, result.total, result.expire),
@@ -178,7 +204,7 @@ final class SubscriptionStore {
                                      proxyPort: proxyPort)
             return
         } catch {
-            guard let i = subscriptions.firstIndex(where: { $0.id == id }) else { return }
+            guard isCurrent(id, gen), let i = subscriptions.firstIndex(where: { $0.id == id }) else { return }
             subscriptions[i].lastError = (error as? KernelError)?.description ?? error.localizedDescription
             if subscriptions[i].name.isEmpty {
                 subscriptions[i].name = String(localized: "订阅 \(autoNameIndex ?? i)")
@@ -188,8 +214,8 @@ final class SubscriptionStore {
     }
 
     private func refreshLocal(_ id: UUID, path: String, viaProxy: Bool) async {
-        busyIDs.insert(id)
-        defer { busyIDs.remove(id) }
+        let gen = beginRefresh(id)
+        defer { endRefresh(id, gen) }
         do {
             guard let idx = subscriptions.firstIndex(where: { $0.id == id }) else { return }
             let url = try localFileURL(for: id, fallbackPath: path)
@@ -202,14 +228,14 @@ final class SubscriptionStore {
                   !nodes.isEmpty else {
                 throw KernelError.message(String(localized: "未解析到节点（暂不支持该本地订阅格式？）"))
             }
-            await applyRefreshResult(id,
+            await applyRefreshResult(id, gen: gen,
                                      nodes: nodes,
                                      autoName: url.deletingPathExtension().lastPathComponent,
                                      traffic: nil,
                                      clashText: ClashYAMLParser.looksLikeClash(text) ? text : nil,
                                      proxyPort: proxyPort)
         } catch {
-            guard let i = subscriptions.firstIndex(where: { $0.id == id }) else { return }
+            guard isCurrent(id, gen), let i = subscriptions.firstIndex(where: { $0.id == id }) else { return }
             subscriptions[i].lastError = (error as? KernelError)?.description ?? error.localizedDescription
             save()
         }
@@ -218,14 +244,14 @@ final class SubscriptionStore {
     /// 换过链接、还没成功刷新的订阅：现有分组和规则属于旧链接，拿到新内容时要先清掉。
     @ObservationIgnored private var staleRuleIDs: Set<UUID> = []
 
-    private func applyRefreshResult(_ id: UUID,
+    private func applyRefreshResult(_ id: UUID, gen: Int,
                                     nodes: [ProxyNode],
                                     autoName: String?,
                                     traffic: (upload: Int64, download: Int64, total: Int64, expire: TimeInterval)?,
                                     clashText: String?,
                                     keepRules: Bool = false,
                                     proxyPort: Int?) async {
-        guard let i = subscriptions.firstIndex(where: { $0.id == id }) else { return }
+        guard isCurrent(id, gen), let i = subscriptions.firstIndex(where: { $0.id == id }) else { return }
         subscriptions[i].nodes = nodes
         subscriptions[i].updatedAt = Date()
         subscriptions[i].lastError = nil
@@ -242,7 +268,7 @@ final class SubscriptionStore {
         if staleRuleIDs.remove(id) != nil { clearSubrules(id) }
         if SettingsStore.shared.importSubscriptionRules {
             if let clashText {
-                await rebuildSubrules(id, clashText: clashText, proxyPort: proxyPort)
+                await rebuildSubrules(id, gen: gen, clashText: clashText, proxyPort: proxyPort)
             } else if !keepRules {   // 一次网络错误不该清掉仍可用的机场分组和规则
                 clearSubrules(id)
             }
@@ -254,7 +280,8 @@ final class SubscriptionStore {
     }
 
     func refreshAll() async {
-        for sub in subscriptions { await refresh(sub.id, viaProxy: sub.updateViaProxy) }
+        // 正在刷新的跳过：重来一次会作废它的结果，万一第二次失败就两头落空
+        for sub in subscriptions where !isBusy(sub.id) { await refresh(sub.id, viaProxy: sub.updateViaProxy) }
     }
 
     // MARK: 自动更新
@@ -276,8 +303,11 @@ final class SubscriptionStore {
     private func runDueAutoUpdates() async {
         let now = Date()
         for sub in subscriptions where sub.autoUpdate && !isBusy(sub.id) {
-            let due = sub.updatedAt.map { now.timeIntervalSince($0) >= Double(sub.updateIntervalMin) * 60 } ?? true
-            if due { await refresh(sub.id, viaProxy: sub.updateViaProxy) }
+            let interval = Double(sub.updateIntervalMin) * 60
+            let due = sub.updatedAt.map { now.timeIntervalSince($0) >= interval } ?? true
+            // 失败的不更新 updatedAt、会一直「到期」：隔半小时再试，别每分钟去敲机场
+            let rested = lastAttempt[sub.id].map { now.timeIntervalSince($0) >= min(interval, 1800) } ?? true
+            if due, rested { await refresh(sub.id, viaProxy: sub.updateViaProxy) }
         }
     }
 
@@ -293,7 +323,7 @@ final class SubscriptionStore {
         }
     }
 
-    private func rebuildSubrules(_ id: UUID, clashText: String, proxyPort: Int?) async {
+    private func rebuildSubrules(_ id: UUID, gen: Int, clashText: String, proxyPort: Int?) async {
         let finalDir = Self.subrulesDir(id)
         let parent = finalDir.deletingLastPathComponent()
         let tmpDir = parent.appendingPathComponent("\(id.uuidString).tmp-\(UUID().uuidString)", isDirectory: true)
@@ -302,6 +332,10 @@ final class SubscriptionStore {
                                              into: tmpDir,
                                              hasProxy: true,
                                              proxyPort: proxyPort)
+        guard isCurrent(id, gen) else {   // 下载规则集期间又刷新了一次，或订阅已删除
+            try? FileManager.default.removeItem(at: tmpDir)
+            return
+        }
         guard ok else {
             try? FileManager.default.removeItem(at: tmpDir)
             // 节点刷新已成功；规则构建失败时保留旧 subrules，避免一次网络或规则集错误清掉仍可用的缓存。
@@ -564,12 +598,7 @@ final class SubscriptionStore {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(subscriptions)
-            let tmp = fileURL.appendingPathExtension("tmp")
-            try data.write(to: tmp)
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-                try FileManager.default.removeItem(at: fileURL)
-            }
-            try FileManager.default.moveItem(at: tmp, to: fileURL)
+            try data.write(to: fileURL, options: .atomic)
         } catch {
             // 尽力而为
         }
@@ -589,7 +618,7 @@ final class SubscriptionStore {
                 return
             }
             let data = try JSONEncoder().encode(id)
-            try data.write(to: subSelectionURL)
+            try data.write(to: subSelectionURL, options: .atomic)
         } catch {
             // 尽力而为
         }

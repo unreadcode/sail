@@ -153,7 +153,7 @@ private struct SubscriptionCard: View {
     static let relativeFmt: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
         f.unitsStyle = .short
-        f.locale = Locale(identifier: "zh_CN")
+        f.locale = Locale(identifier: Bundle.main.preferredLocalizations.first ?? "en")
         return f
     }()
 
@@ -199,10 +199,11 @@ private struct SubscriptionCard: View {
             Button { Task { await store.refresh(sub.id, viaProxy: sub.updateViaProxy) } } label: {
                 Label("更新", systemImage: "arrow.clockwise")
             }
+            .disabled(store.isBusy(sub.id))
             Button { Task { await store.refresh(sub.id, viaProxy: true) } } label: {
                 Label("更新（代理）", systemImage: "arrow.clockwise.circle")
             }
-            .disabled(!KernelRunner.shared.isRunning)
+            .disabled(!KernelRunner.shared.isRunning || store.isBusy(sub.id))
             Divider()
             Button { onDialer() } label: { Label("前置代理…", systemImage: "link") }
                 .disabled(sub.nodes.isEmpty)

@@ -32,7 +32,7 @@ final class KernelRunner {
     /// 规则集下载专用入站（只听本机，固定走主选择器，见 RuleSetFiles）。每次启动换端口，不能在 makeConfig 里挑：配置会每次都不同。
     private(set) static var fetchPort = ClashAPI.freePort()
     nonisolated static let fetchInboundTag = "sail-fetch"
-    private var lastAppliedConfig: String?   // 最近一次启动所用配置（归一化 JSON）；用于「无变化跳过重启」
+    private var lastAppliedConfig: [String: Any]?   // 最近一次启动所用配置；用于「无变化跳过重启」
     private var startFailed = false          // 上次启动失败 / 连崩后已放弃自动重启：用户改了配置就该再试一次
     private var activeMixedPort = SettingsStore.defaultPort   // 当前内核实际监听的 mixed 端口（设置里的可能刚改、尚未重启生效）
     /// 内核不接受的节点：outboundJSON → 原因。启动前校验时发现，本次运行期间以占位代替；订阅刷新后内容变了自然重新尝试。
@@ -40,6 +40,7 @@ final class KernelRunner {
     /// 内核不接受的路由 / DNS 规则（归一化 JSON），不放进配置。每次启动重新判定：规则能否成立取决于当时有哪些组、规则集。
     private var skippedRules: Set<String> = []
     private var systemProxyTask: Task<Void, Never>?   // 串行化系统代理的接管 / 撤下
+    private var networkTask: Task<Void, Never>?
     private var systemProxyApplied = false            // 本会话是否向系统写过代理且尚未撤下（退出收尾据此兜底）
     private let maxLogLines = 2000
 
@@ -124,6 +125,9 @@ final class KernelRunner {
         }
 
         logLines.removeAll()
+        Task { [weak self] in   // 清空日志之后再写，否则提醒会被清掉
+            self?.logPasswordNotice(await Task.detached { SystemProxy.takePendingPasswordNotice() }.value)
+        }
 
         // clash_api 每次启动换一个新的空闲端口：避免重绑上一内核刚优雅退出、仍处 TIME_WAIT 的端口
         // （clash server 未设 SO_REUSEADDR → 重绑同端口 address already in use → FATAL），也顺带躲开别的 Clash 客户端的固定 9090。
@@ -190,7 +194,7 @@ final class KernelRunner {
             // 顺带过一遍内核校验：隔离坏节点和坏规则，其它问题直接报出原因，不必等内核反复崩溃。
             let (config, port) = try await checkedConfig(tun: useHelper)
             guard runState == .starting else { return }
-            lastAppliedConfig = Self.normalized(config)
+            lastAppliedConfig = config
             if useHelper {
                 // helper 模式：配置交给 root helper 起 sing-box（TUN 需要 root，本进程不持有内核进程）
                 let data = try JSONSerialization.data(withJSONObject: config)
@@ -218,10 +222,13 @@ final class KernelRunner {
                 let pipe = Pipe()
                 proc.standardOutput = pipe
                 proc.standardError = pipe
+                let buffer = LineBuffer()
                 pipe.fileHandleForReading.readabilityHandler = { handle in
                     let data = handle.availableData
-                    guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-                    let lines = text.split(whereSeparator: \.isNewline).map(String.init)
+                    // 空 = 内核已退出、管道读完：交出最后一行（常是 FATAL 原因）并解除回调
+                    // 经 pipe 解除，让回调持有它到读完为止：process 置 nil 后没有别人持有，未读的日志会随它一起丢掉
+                    if data.isEmpty { pipe.fileHandleForReading.readabilityHandler = nil }
+                    let lines = data.isEmpty ? buffer.flush() : buffer.append(data)
                     guard !lines.isEmpty else { return }
                     Task { @MainActor in KernelRunner.shared.appendLogs(lines) }
                 }
@@ -230,7 +237,10 @@ final class KernelRunner {
                     let bySignal = finished.terminationReason == .uncaughtSignal
                     Task { @MainActor in KernelRunner.shared.handleTermination(code: code, bySignal: bySignal) }
                 }
-                try proc.run()
+                do { try proc.run() } catch {
+                    pipe.fileHandleForReading.readabilityHandler = nil
+                    throw error
+                }
                 process = proc
                 startedAt = Date()
             }
@@ -271,18 +281,42 @@ final class KernelRunner {
         if SettingsStore.shared.systemProxyEnabled { syncSystemProxy() }
     }
 
+    private var ownPorts: Set<Int> { [activeMixedPort, SettingsStore.shared.mixedPort] }
+
+    private func logPasswordNotice(_ names: [String]) {
+        appendLogs(names.map { String(localized: "[监测] ⚠️ 已还原「\($0)」原来的系统代理，但其密码无法读取，请到系统设置里重新填写") })
+    }
+
+    /// 网络变了（插上新网卡、启用某个网络服务等）：接管期间新出现的服务也要指向 Sail。
+    func networkChanged() {
+        networkTask?.cancel()
+        networkTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))   // 切换网络会连着来好几次
+            guard let self, !Task.isCancelled, SettingsStore.shared.systemProxyEnabled, self.isRunning else { return }
+            self.syncSystemProxy(onlyNew: true)
+        }
+    }
+
     /// 让 OS 层的系统代理与当前状态一致：开关开启且内核在跑 → 指向实际监听端口，否则撤下。
     /// 逐个排队、**轮到执行时才读状态**：快速开关 / 启停交错时，最后一次总按最新状态落定，不会被先前排队的操作覆盖。
     /// 只在「开关变化」或「开关开着时内核起停」时调用，免得平白清掉用户自己或别的软件设的代理。
     @discardableResult
-    func syncSystemProxy() -> Task<Void, Never> {
+    func syncSystemProxy(onlyNew: Bool = false) -> Task<Void, Never> {
         let prev = systemProxyTask
         let task = Task { @MainActor in
             await prev?.value
             let on = SettingsStore.shared.systemProxyEnabled && self.isRunning
-            let port = self.activeMixedPort
-            if on { self.systemProxyApplied = true }
-            await Task.detached { on ? SystemProxy.enable(port: port) : SystemProxy.disable() }.value
+            let port = self.activeMixedPort, ports = self.ownPorts
+            if onlyNew, !on { return }
+            if on {
+                self.systemProxyApplied = true
+                SystemProxy.watchNetwork()
+            }
+            let needPassword = await Task.detached {
+                if on { SystemProxy.enable(port: port, onlyNew: onlyNew); return [String]() }
+                return SystemProxy.disable(ports: ports)
+            }.value
+            self.logPasswordNotice(needPassword)
             if !on { self.systemProxyApplied = false }
         }
         systemProxyTask = task
@@ -403,7 +437,9 @@ final class KernelRunner {
         let store = SubscriptionStore.shared
         let nodes = store.selectedSubscription?.nodes ?? []
         let extras = store.ruleTargetSubscriptions(excluding: store.selectedSubscription?.id)
-        let bad = (nodes + extras.flatMap(\.nodes)).filter { rejectedNodes[$0.outboundJSON] != nil }
+        var seen = Set<String>()   // 前置节点可能被几个订阅共用，也可能本就在列表里
+        let bad = (nodes + extras.flatMap { $0.nodes + [$0.dialer].compactMap { $0 } })
+            .filter { rejectedNodes[$0.outboundJSON] != nil && seen.insert($0.outboundJSON).inserted }
         guard !bad.isEmpty else { return }
         appendLogs(bad.prefix(20).map {
             String(localized: "[启动] ⚠️ 节点「\($0.label)」不受内核支持，经过它的连接会失败：\(rejectedNodes[$0.outboundJSON] ?? "")")
@@ -520,10 +556,13 @@ final class KernelRunner {
 
         do {
             try FileManager.default.createDirectory(at: KernelPaths.kernelDir, withIntermediateDirectories: true)
-            // 覆盖刷新：此刻用户态内核未运行（start() 已 guard .stopped），即便有孤儿在跑也是 unlink 旧 inode、不影响其退出
-            if exists { try FileManager.default.removeItem(at: dest) }
-            try FileManager.default.copyItem(at: bundled, to: dest)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
+            // 先拷到旁边再改名顶替：拷贝失败（磁盘满等）时旧内核还在。即便有孤儿在跑也只是换掉目录项、不影响其退出
+            let tmp = KernelPaths.kernelDir.appendingPathComponent("sing-box.new")
+            try? FileManager.default.removeItem(at: tmp)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            try FileManager.default.copyItem(at: bundled, to: tmp)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmp.path)
+            guard rename(tmp.path, dest.path) == 0 else { return }
             UserDefaults.standard.set(appVer, forKey: key)
         } catch {
             // 尽力而为：失败则保留旧内核（若有）
@@ -584,12 +623,24 @@ final class KernelRunner {
         await serialized {
             // 没在跑但上次是启动失败：改端口 / 改 Mixin / 换订阅往往正是在修它，配置变了就再试一次
             guard self.isRunning || (self.runState == .stopped && self.startFailed) else { return }
-            if let now = Self.normalized(self.makeConfig()), now == self.lastAppliedConfig {
+            if let now = Self.normalized(self.makeConfig()), now == self.lastAppliedConfig.flatMap(Self.normalized) {
                 self.appendLogs([String(localized: "配置无变化，跳过重启")])
                 return
             }
             await self.restartCore()
         }
+    }
+
+    /// 分组已在运行中的内核里热切成功：同步到比对基线，免得下次「配置有无变化」把它当成改动而白白重启。
+    func noteHotSwitch(group: String, member: String) {
+        guard var config = lastAppliedConfig, var outs = config["outbounds"] as? [[String: Any]],
+              let i = outs.firstIndex(where: { $0["tag"] as? String == group && $0["type"] as? String == "selector" }),
+              // Mixin 自带 outbounds 时选择进不了配置：以实际会生成的为准，否则基线反而对不上
+              let now = (makeConfig()["outbounds"] as? [[String: Any]])?.first(where: { $0["tag"] as? String == group }),
+              now["default"] as? String == member else { return }
+        outs[i]["default"] = member
+        config["outbounds"] = outs
+        lastAppliedConfig = config
     }
 
     /// 配置的归一化 JSON（键排序，保证同一份配置每次序列化结果一致，可直接字符串比对）。
@@ -606,7 +657,7 @@ final class KernelRunner {
         MainActor.assumeIsolated {
             // 先释放系统代理，避免退出后用户断网。开关已关但撤下操作还没执行完就退出的情况也要兜住。
             if SettingsStore.shared.systemProxyEnabled || systemProxyApplied {
-                SystemProxy.disable(final: true)
+                SystemProxy.disable(ports: ownPorts, final: true)
             }
             // helper 模式：同步停掉 root 起的内核，否则退出后残留 root TUN 占路由表 → 整机断网
             if ranViaHelper {
@@ -632,8 +683,7 @@ final class KernelRunner {
     private func handleTermination(code: Int32, bySignal: Bool) {
         let wasStopping = (runState == .stopping)
         let uptime = startedAt.map { Date().timeIntervalSince($0) } ?? 0
-        // 解除日志管道的读回调，避免其 dispatch source + FileHandle 在多次启停后累积
-        (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        // 日志管道的读回调由它自己读到结尾时解除（见 startCore）；这里解除会丢掉还没读完的最后几行
         process = nil
         startedAt = nil
         runState = .stopped
@@ -666,6 +716,24 @@ final class KernelRunner {
             startFailed = true
             errorMessage = String(localized: "\(why)。已连续 \(crashCount) 次异常退出，停止自动重启——请检查节点配置或查看日志。")
             disableSystemProxyIfNeeded()
+        }
+    }
+
+    /// 把字节流切成完整的行再解码：一次读到的块可能断在某个汉字中间，整块解码会失败、把日志丢掉。只在单一回调 / 任务里用。
+    nonisolated private final class LineBuffer: @unchecked Sendable {
+        private var data = Data()
+
+        func append(_ chunk: Data) -> [String] {
+            data.append(chunk)
+            guard let end = data.lastIndex(of: 0x0A) else { return data.count > 1 << 20 ? flush() : [] }
+            let text = String(decoding: data[...end], as: UTF8.self)
+            data = Data(data[data.index(after: end)...])
+            return text.split(whereSeparator: \.isNewline).map(String.init)
+        }
+
+        func flush() -> [String] {
+            defer { data = Data() }
+            return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init)
         }
     }
 
@@ -729,6 +797,7 @@ final class KernelRunner {
         helperLogTask = Task { [weak self] in
             var offset: UInt64 = 0
             var first = true
+            let buffer = LineBuffer()
             while !Task.isCancelled {
                 if !first { try? await Task.sleep(for: .seconds(1)) }
                 first = false
@@ -736,15 +805,17 @@ final class KernelRunner {
                 guard let fh = FileHandle(forReadingAtPath: path) else { continue }
                 defer { try? fh.close() }
                 let size = (try? fh.seekToEnd()) ?? 0
-                if size < offset { offset = 0 }   // 新内核 O_TRUNC 截断 → 重读
-                guard size > offset else { continue }
-                try? fh.seek(toOffset: offset)
-                let data = (try? fh.readToEnd()) ?? Data()
-                offset = size
-                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { continue }
-                let lines = text.split(whereSeparator: \.isNewline).map { HelperMessages.localizeLogLine(String($0)) }
-                if !lines.isEmpty { self.appendLogs(lines) }
-
+                var lines: [String] = []
+                if size < offset { lines = buffer.flush(); offset = 0 }   // 新内核 O_TRUNC 截断 → 重读
+                if size > offset {
+                    try? fh.seek(toOffset: offset)
+                    let data = (try? fh.readToEnd()) ?? Data()
+                    offset += UInt64(data.count)   // 按实际读到的算：取大小之后又追加的也读进来了
+                    lines += buffer.append(data)
+                } else {
+                    lines += buffer.flush()   // 没有新内容了：不完整的末行也交出来
+                }
+                if !lines.isEmpty { self.appendLogs(lines.map { HelperMessages.localizeLogLine($0) }) }
             }
         }
     }
@@ -1018,7 +1089,8 @@ final class KernelRunner {
         // 引用了还没下载好的规则集的用户规则先不生效。不能靠占位「永不命中」：带 invert 的会反过来命中全部流量
         let definedSets = Set((route["rule_set"] as? [[String: Any]] ?? []).compactMap { $0["tag"] as? String })
         let pendingSets = Set(extraSets.filter(RuleStore.isPending).compactMap { $0["tag"] as? String }).subtracting(definedSets)
-        let userRules = RuleStore.shared.singBoxRules(proxyTag: ruleProxyTag, validOutboundTags: validOutboundTags,
+        // 只在规则模式生效：全局 = 全部走代理，直连 = 全部直连，与 Clash 一致
+        let userRules = mode != .rule ? [] : RuleStore.shared.singBoxRules(proxyTag: ruleProxyTag, validOutboundTags: validOutboundTags,
                                                       subscriptionTags: topo.subscriptionTags)
             .filter { RuleStore.references(in: $0).ruleSets.isDisjoint(with: pendingSets) }
         if !userRules.isEmpty {

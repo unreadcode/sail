@@ -210,6 +210,7 @@ enum ProxyTopology {
         var id: UUID
         var name: String
         var nodes: [ProxyNode]
+        var dialer: ProxyNode? = nil   // 该订阅自己的前置代理
     }
 
     /// 构建出站拓扑。
@@ -248,9 +249,11 @@ enum ProxyTopology {
         let importedGroupNames = Set(importedGroups.compactMap { $0["tag"] as? String })
         mapDetours(&nodeOuts, nameToTag: nameToTag, groupNames: importedGroupNames)
         var dialerOuts: [[String: Any]] = []
-        var dialerTag: String?
+        var dialerByNode: [String: String] = [:]   // 节点 tag → 用户前置 tag
         if let dialer {
-            (dialerOuts, dialerTag) = applyDialer(dialer, to: &nodeOuts, usedTags: Set(nodeTags).union(importedGroupNames), rejected: rejected)
+            let applied = applyDialer(dialer, to: &nodeOuts, usedTags: Set(nodeTags).union(importedGroupNames), rejected: rejected)
+            dialerOuts = applied.extra
+            if let t = applied.tag { for n in nodeTags where n != t { dialerByNode[n] = t } }
         }
 
         var groupOuts: [[String: Any]]
@@ -300,7 +303,8 @@ enum ProxyTopology {
                                                    healthCheckURL: healthCheckURL)
             guard let tag = built.selectorTag else { continue }
             subscriptionTags[ex.id] = tag
-            extraNodeOuts += built.nodes
+            extraNodeOuts += built.nodes + built.dialerOuts
+            dialerByNode.merge(built.dialerByNode) { a, _ in a }
             groupOuts += built.groups
             extraGroupTags.formUnion(built.groups.compactMap { $0["tag"] as? String })
             for o in built.nodes {
@@ -312,17 +316,14 @@ enum ProxyTopology {
         clearPlaceholderDetours(&chainOuts)
         sanitizeDetours(&chainOuts, groups: groupOuts)
         // 订阅自带前置被断开（目标没了 / 成环）的节点，补挂用户前置；再校验一遍（前置在本订阅内时仍可能成环）。
-        if let dialerTag {
-            let nodeTagSet = Set(nodeTags)
-            var patched = false
-            for i in chainOuts.indices {
-                guard let t = chainOuts[i]["tag"] as? String, nodeTagSet.contains(t), t != dialerTag,
-                      chainOuts[i]["detour"] == nil, !isPlaceholder(chainOuts[i]) else { continue }
-                chainOuts[i]["detour"] = dialerTag
-                patched = true
-            }
-            if patched { sanitizeDetours(&chainOuts, groups: groupOuts) }
+        var patched = false
+        for i in chainOuts.indices {
+            guard let t = chainOuts[i]["tag"] as? String, let front = dialerByNode[t],
+                  chainOuts[i]["detour"] == nil, !isPlaceholder(chainOuts[i]) else { continue }
+            chainOuts[i]["detour"] = front
+            patched = true
         }
+        if patched { sanitizeDetours(&chainOuts, groups: groupOuts) }
         // REJECT 成员对应的拦截出站，有组用到才加
         let rejectOuts = groupOuts.contains { ($0["outbounds"] as? [String] ?? []).contains(SpecialOutbound.reject) }
             ? [placeholder(tag: SpecialOutbound.reject)] : []
@@ -339,9 +340,10 @@ enum ProxyTopology {
                                                        overrides: [String: String],
                                                        rejected: Set<String> = [],
                                                        healthCheckURL: String)
-        -> (nodes: [[String: Any]], groups: [[String: Any]], selectorTag: String?) {
+        -> (nodes: [[String: Any]], groups: [[String: Any]], selectorTag: String?,
+            dialerOuts: [[String: Any]], dialerByNode: [String: String]) {
         var (outs, nameToTag) = nodeOutbounds(tagged(ex.nodes, reserved: []), rejected: rejected)
-        guard !outs.isEmpty else { return ([], [], nil) }
+        guard !outs.isEmpty else { return ([], [], nil, [], [:]) }
         let base = ex.name.trimmingCharacters(in: .whitespaces).isEmpty ? String(localized: "订阅") : ex.name
         let selTag = uniqueTag(base, used: &usedTags)
         let autoGroupTag = uniqueTag(String(localized: "\(base) · 自动"), used: &usedTags)
@@ -367,7 +369,15 @@ enum ProxyTopology {
             "type": "selector", "tag": selTag, "outbounds": selMembers,
             "default": overrides[selTag].flatMap { selMembers.contains($0) ? $0 : nil } ?? autoGroupTag,
         ]
-        return (outs, [sel, auto], selTag)
+        // 前置不进成员列表：它可能是别的订阅的节点
+        var dialerOuts: [[String: Any]] = [], dialerByNode: [String: String] = [:]
+        if let dialer = ex.dialer {
+            let applied = applyDialer(dialer, to: &outs, usedTags: usedTags, rejected: rejected)
+            dialerOuts = applied.extra
+            usedTags.formUnion(applied.extra.compactMap { $0["tag"] as? String })
+            if let t = applied.tag { for m in members where m != t { dialerByNode[m] = t } }
+        }
+        return (outs, [sel, auto], selTag, dialerOuts, dialerByNode)
     }
 
     // MARK: 链式代理（detour）

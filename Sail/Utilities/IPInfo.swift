@@ -44,7 +44,8 @@ final class IPInfo {
     private struct Result { var ip: String; var location: String; var org: String }
 
     nonisolated private static func fetch(proxyPort: Int?) async -> Result? {
-        guard let url = URL(string: "http://ip-api.com/json/?lang=zh-CN&fields=status,country,regionName,city,isp,org,query") else { return nil }
+        let lang = (Bundle.main.preferredLocalizations.first ?? "en").hasPrefix("zh") ? "zh-CN" : "en"   // 该接口没有繁体
+        guard let url = URL(string: "http://ip-api.com/json/?lang=\(lang)&fields=status,country,regionName,city,isp,org,query") else { return nil }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 10
         if let port = proxyPort {

@@ -88,10 +88,7 @@ final class MixinStore {
         do {
             try FileManager.default.createDirectory(at: KernelPaths.supportDir, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(Persisted(enabled: enabled, priority: priority, text: text))
-            let tmp = fileURL.appendingPathExtension("tmp")
-            try data.write(to: tmp)
-            if FileManager.default.fileExists(atPath: fileURL.path) { try FileManager.default.removeItem(at: fileURL) }
-            try FileManager.default.moveItem(at: tmp, to: fileURL)
+            try data.write(to: fileURL, options: .atomic)
         } catch { /* 尽力而为 */ }
     }
 }

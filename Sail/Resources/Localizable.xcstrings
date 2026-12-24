@@ -9972,6 +9972,94 @@
           }
         }
       }
+    },
+    "[监测] ⚠️ 已还原「%@」原来的系统代理，但其密码无法读取，请到系统设置里重新填写" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[Monitor] ⚠️ Restored the previous system proxy of “%@”, but its password can't be read. Re-enter it in System Settings."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[监测] ⚠️ 已还原「%@」原来的系统代理，但其密码无法读取，请到系统设置里重新填写"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "[監測] ⚠️ 已還原「%@」原來的系統代理，但其密碼無法讀取，請到系統設置裏重新填寫"
+          }
+        }
+      }
+    },
+    "上次更新没有完成，已恢复原来的版本" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The last update didn't finish. The previous version was restored."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上次更新没有完成，已恢复原来的版本"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上次更新沒有完成，已恢復原來的版本"
+          }
+        }
+      }
+    },
+    "没有权限替换 %@（可能由其他用户安装），请下载安装包手动更新" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No permission to replace %@ (it may have been installed by another user). Download the installer and update manually."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有权限替换 %@（可能由其他用户安装），请下载安装包手动更新"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "沒有權限替換 %@（可能由其他用戶安裝），請下載安裝包手動更新"
+          }
+        }
+      }
+    },
+    "当前是「%@」模式，规则不生效；切到规则模式后恢复" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rules are inactive in %@ mode. Switch to Rule mode to use them."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当前是「%@」模式，规则不生效；切到规则模式后恢复"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "當前是「%@」模式，規則不生效；切到規則模式後恢復"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

@@ -13,6 +13,18 @@
 		<string>zh-Hans</string>
 		<string>zh-Hant</string>
 	</array>
+	<!-- 规则列表拖拽排序专用类型（见 RulesView） -->
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.unreadcode.Sail.rule</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<!-- 代理客户端需从用户提供的任意 HTTP 地址拉取订阅，放开 ATS -->

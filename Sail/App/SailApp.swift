@@ -86,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         Task { await AppUpdater.shared.check() }  // 静默检查新版本（结果在「设置→关于」展示）
         // 内核随 app 常驻：启动即拉起（已安装时）
         Task { await KernelRunner.shared.start() }
+        LatencyTester.cleanLeftovers()
         LatencyTester.shared.restartAuto()       // 自动延迟检查（按设置）
         SubscriptionStore.shared.startAutoUpdate()  // 订阅自动更新（按各订阅间隔）
 
@@ -129,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        LatencyTester.shared.terminateForAppExit()   // 先清：下面停主内核可能要等几秒
         KernelRunner.shared.terminateForAppExit()
     }
 

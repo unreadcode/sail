@@ -5,7 +5,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."   # 仓库根目录
 
-PINNED="1.14.7"   # ← 升级内核改这里
+PINNED="1.14.7"   # ← 升级内核改这里，并同步更新下面的校验和
+# darwin-arm64 压缩包的 SHA-256，查法：
+#   gh api repos/SagerNet/sing-box/releases/tags/v<版本> --jq '.assets[]|select(.name|test("darwin-arm64.tar.gz$"))|.digest'
+PINNED_SHA256="51856cf9ee9fcf7878bb0aadf6ac8579474a0bbf22621aa6ad5214012ddd436b"
 REPO="SagerNet/sing-box"
 VER="${1:-${KERNEL_VERSION:-$PINNED}}"
 VER="${VER#v}"     # 去掉前缀 v
@@ -24,16 +27,22 @@ fi
 echo "▶ 下载 sing-box ${VER} … ($URL)"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 curl -fL --retry 3 -o "$TMP/kernel.tar.gz" "$URL"
+if [ "$VER" = "$PINNED" ]; then
+  echo "${PINNED_SHA256}  $TMP/kernel.tar.gz" | shasum -a 256 -c - >/dev/null || {
+    echo "✗ 校验和不符：上游文件被替换，或升级版本后忘了更新 PINNED_SHA256"; exit 1; }
+else
+  echo "⚠️ 不是锁定版本（${PINNED}），跳过校验和检查"
+fi
 tar -xzf "$TMP/kernel.tar.gz" -C "$TMP"
 BIN="$TMP/${ASSET}/sing-box"
 [ -f "$BIN" ] || { echo "✗ 解压后未找到 sing-box"; exit 1; }
 
-# 校验：必须是 Mach-O；能跑则版本须相符（arm64 runner 上可跑，x86 runner 跳过运行校验）
+# 校验：必须是 Mach-O；arm64 机器上必须能跑且版本相符（x86 跑不了，跳过运行校验）
 file "$BIN" | grep -q "Mach-O" || { echo "✗ 不是 Mach-O 可执行文件，疑似下载损坏/被换包"; exit 1; }
 chmod +x "$BIN"
 got="$(ver_of "$BIN" || true)"
-if [ -n "$got" ] && [ "$got" != "$VER" ]; then
-  echo "✗ 版本不符：期望 $VER，实际 $got"; exit 1
+if [ "$got" != "$VER" ] && { [ -n "$got" ] || [ "$(uname -m)" = "arm64" ]; }; then
+  echo "✗ 版本不符或无法运行：期望 ${VER}，实际 ${got:-无输出}"; exit 1
 fi
 
 mkdir -p "$(dirname "$DEST")"

@@ -104,9 +104,6 @@ final class GeoData {
             throw NSError(domain: "geo", code: -2,
                           userInfo: [NSLocalizedDescriptionKey: String(localized: "校验失败：返回内容不是有效的规则集（可能是限速页或被劫持的内容）")])
         }
-        let tmp = dest.appendingPathExtension("tmp")
-        try data.write(to: tmp)
-        if FileManager.default.fileExists(atPath: dest.path) { try FileManager.default.removeItem(at: dest) }
-        try FileManager.default.moveItem(at: tmp, to: dest)
+        try data.write(to: dest, options: .atomic)
     }
 }
